@@ -220,6 +220,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     return snapshot
   }
 
+  // A rejected promise nobody awaits makes Orca's plugin host kill the worker,
+  // so background work logs its failure instead of letting it escape.
+  function logBackgroundFailure(what: string): (err: unknown) => void {
+    return (err) => orca.log(`${what} failed: ${(err as Error)?.message ?? String(err)}`)
+  }
+
   function enqueueCoalescedRefresh(): void {
     if (disposed) return
     if (refreshInFlight) {
@@ -227,13 +233,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       return
     }
     refreshInFlight = true
-    void serial(() => refreshInternal(true)).finally(() => {
-      refreshInFlight = false
-      if (refreshPending && !disposed) {
-        refreshPending = false
-        enqueueCoalescedRefresh()
-      }
-    })
+    void serial(() => refreshInternal(true))
+      .catch(logBackgroundFailure('refresh'))
+      .finally(() => {
+        refreshInFlight = false
+        if (refreshPending && !disposed) {
+          refreshPending = false
+          enqueueCoalescedRefresh()
+        }
+      })
   }
 
   function scheduleRefresh(): void {
@@ -394,13 +402,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     focusedWorkspace = ev.context?.displayName || null
     // Publish immediately so "跟随当前工作区" updates without waiting for CLI refresh.
     if (refreshedAt > 0) {
-      void serial(async () => publish(await loadStore()))
+      void serial(async () => publish(await loadStore())).catch(logBackgroundFailure('publish'))
     }
     scheduleRefresh()
   })
 
   const subSettings = orca.settings.onDidChange(() => {
-    void serial(async () => publish(await loadStore()))
+    void serial(async () => publish(await loadStore())).catch(logBackgroundFailure('publish'))
   })
 
   if (!isTestAdapter) {
