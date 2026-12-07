@@ -1,4 +1,4 @@
-import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
+import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import type { LiveSession } from './protocol'
 import type { FocusNativeChatOptions, OrcaCliAdapter } from './orcaCli'
 import * as workerModule from './worker'
@@ -210,5 +210,23 @@ test('card.open routes bot sessions directly through native focusBotChat without
   assert.deepEqual(cli.focusedBots, [{ botName: '总控助手', sessionId: 'bot-101' }])
   assert.deepEqual(cli.focusedTabs, [])
   assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('a host call failing during a background refresh is logged, not left as an unhandled rejection', async () => {
+  // node:test fails this test if the refresh's rejection goes unhandled.
+  workerModule.__setCliAdapterForTests(makeMockCli({ list: [] }))
+  const worker = await mountWorker(workerModule, {
+    host: mockHost({
+      results: {
+        'storage.set': () => {
+          throw hostError('timeout', 'storage.set timed out')
+        }
+      }
+    })
+  })
+  await worker.emit('agent.status.changed', { workspaceId: 'w', paneKey: 'p', state: 'done', receivedAt: Date.now() })
+  await new Promise((resolve) => setTimeout(resolve, 1000))
+  assert.ok(worker.logs.some((line) => line.includes('refresh failed: storage.set timed out')))
   await worker.deactivate()
 })
