@@ -32,6 +32,10 @@
     ],
     "commands": [
       {
+        "id": "open-board",
+        "title": "对话审查看板：打开看板"
+      },
+      {
         "id": "toggle-sidebar",
         "title": "对话审查看板：打开或收起右侧栏",
         "action": "sidebar.right.toggle"
@@ -53,8 +57,8 @@
         "text": "审查看板",
         "icon": "bell",
         "tone": "neutral",
-        "tooltip": "点击打开或收起对话审查看板",
-        "command": "toggle-sidebar"
+        "tooltip": "点击打开对话审查看板",
+        "command": "open-board"
       }
     ],
     "settings": [

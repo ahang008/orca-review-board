@@ -27,6 +27,8 @@ import {
 const STORE_KEY = 'review-store-v1'
 const POLL_INTERVAL_MS = 15_000
 const DEBOUNCE_MS = 400
+/** The panel the status bar item opens; matches `contributes.panels[0].id`. */
+const PANEL_ID = 'review-board'
 
 let injectedAdapter: OrcaCliAdapter | null = null
 let activeStop: (() => void) | null = null
@@ -379,6 +381,15 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('card.detail', async ({ id }) => {
     return cli.readLatestReply(id)
+  })
+
+  // Status bar click: show the board itself. When the CLI cannot (no workspace open, a full-page view),
+  // fall back to toggling the right sidebar, which is what the button did before.
+  orca.commands.register('open-board', async () => {
+    const opened = await cli.openOwnPanel(PANEL_ID)
+    if (opened.ok) return
+    orca.log(`打开看板失败，改为开关右侧栏：${opened.error ?? '未知原因'}`)
+    await orca.host.call('commands.run', { action: 'sidebar.right.toggle' }).catch(() => {})
   })
 
   orca.commands.register('refresh', async () => {

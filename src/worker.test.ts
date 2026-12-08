@@ -7,19 +7,25 @@ afterEach(() => {
   workerModule.__setCliAdapterForTests(null)
 })
 
-function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
+function makeMockCli(
+  sessionsRef: { list: LiveSession[] },
+  openPanelResult: { ok: boolean; error?: string } = { ok: true }
+): OrcaCliAdapter & {
   sentReplies: { id: string; text: string }[]
   focused: string[]
   focusedBots: { botName: string; sessionId: string }[]
   focusedTabs: string[]
   focusedTabOptions: (FocusNativeChatOptions | undefined)[]
+  openedPanels: string[]
 } {
   const sentReplies: { id: string; text: string }[] = []
   const focused: string[] = []
   const focusedBots: { botName: string; sessionId: string }[] = []
   const focusedTabs: string[] = []
   const focusedTabOptions: (FocusNativeChatOptions | undefined)[] = []
+  const openedPanels: string[] = []
   return {
+    openedPanels,
     sentReplies,
     focused,
     focusedBots,
@@ -48,6 +54,10 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
     async readLatestReply(id) {
       const hit = sessionsRef.list.find((s) => s.id === id)
       return { ok: true, text: hit?.lastAssistantMessage || '' }
+    },
+    async openOwnPanel(panelId) {
+      openedPanels.push(panelId)
+      return openPanelResult
     }
   }
 }
@@ -211,4 +221,22 @@ test('card.open routes bot sessions directly through native focusBotChat without
   assert.deepEqual(cli.focusedTabs, [])
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
+})
+
+test('status bar command opens the board panel, and toggles the right sidebar when that fails', async () => {
+  const cli = makeMockCli({ list: [] })
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({ results: { 'commands.run': { ran: true } } })
+  const worker = await mountWorker(workerModule, { host })
+  await worker.command('open-board')
+  assert.deepEqual(cli.openedPanels, ['review-board'])
+  assert.equal(host.callsOf('commands.run').length, 0)
+
+  const failing = makeMockCli({ list: [] }, { ok: false, error: 'no_workspace' })
+  workerModule.__setCliAdapterForTests(failing)
+  const host2 = mockHost({ results: { 'commands.run': { ran: true } } })
+  const worker2 = await mountWorker(workerModule, { host: host2 })
+  await worker2.command('open-board')
+  assert.deepEqual(host2.callsOf('commands.run'), [{ action: 'sidebar.right.toggle' }])
+  assert.equal(worker2.refusals.length, 0)
 })
