@@ -20,9 +20,13 @@ export interface OrcaCliAdapter {
   ): Promise<{ ok: boolean; via?: 'tab' | 'sidebar'; error?: string }>
   sendReply(session: LiveSession, text: string): Promise<{ ok: boolean; message?: string }>
   readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }>
+  /** Shows this plugin's own panel in the right sidebar via `orca plugin open`. */
+  openOwnPanel(panelId: string): Promise<{ ok: boolean; error?: string }>
 }
 
 const ORCA_BUNDLE_ID = 'com.stablyai.orca'
+/** The manifest's `id`; the installed plugin key is `<publisher>.<id>`. */
+const PLUGIN_ID = 'review-board'
 
 function resolveOrcaExecutable(): string {
   const fromEnv = process.env.ORCA_CLI_COMMAND
@@ -1373,6 +1377,36 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         }
       }
       return { ok: true, text: '暂未读到助手正文回复。' }
+    },
+
+    async openOwnPanel(panelId: string): Promise<{ ok: boolean; error?: string }> {
+      const key = await resolveOwnPluginKey(panelId)
+      if (!key.ok) return key
+      const opened = await runOrcaJson(['plugin', 'open', key.pluginKey, '--panel', panelId, '--json'])
+      return opened.ok ? { ok: true } : { ok: false, error: opened.error }
     }
   }
+}
+
+/**
+ * The plugin key depends on how it was installed (`ahang008.review-board` from git, `local.review-board`
+ * in development), and the worker API does not expose it, so it is looked up once from `orca plugin list`.
+ */
+let ownPluginKey: string | null = null
+async function resolveOwnPluginKey(panelId: string): Promise<{ ok: true; pluginKey: string } | { ok: false; error: string }> {
+  if (ownPluginKey) return { ok: true, pluginKey: ownPluginKey }
+  const listed = await runOrcaJson(['plugin', 'list', '--json'])
+  if (!listed.ok) return { ok: false, error: listed.error || '读取插件列表失败' }
+  const plugins = ((listed.result as { plugins?: unknown[] } | null)?.plugins ?? []) as {
+    pluginKey?: string
+    status?: string
+    panels?: { id?: string }[]
+  }[]
+  const mine = plugins.filter(
+    (plugin) => plugin.pluginKey?.endsWith(`.${PLUGIN_ID}`) && plugin.panels?.some((panel) => panel.id === panelId)
+  )
+  const hit = mine.find((plugin) => plugin.status === 'running') ?? mine[0]
+  if (!hit?.pluginKey) return { ok: false, error: '在插件列表里没找到对话审查看板' }
+  ownPluginKey = hit.pluginKey
+  return { ok: true, pluginKey: ownPluginKey }
 }

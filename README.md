@@ -18,7 +18,7 @@
 3. **一步直达，也能在侧栏直接看完、直接回**
    - 点击「去查看」直接跳进对应工作区的目标对话标签页或 Bot 主聊天窗。
    - 点击「看全文」在右侧栏直接展开 Markdown 完整回复；点击「回复」原地发出追问，状态立刻切回「进行中」。
-   - 底部状态栏实时显示待审查与进行中数量，点击或按 `Cmd+Option+R`（Windows/Linux 为 `Ctrl+Alt+R`）随时呼出或收起。
+   - 底部状态栏实时显示待审查与进行中数量，点击直接打开看板（右侧栏停在别的页时也会切到看板）；按 `Cmd+Option+R`（Windows/Linux 为 `Ctrl+Alt+R`）随时呼出或收起右侧栏。
 
 ## 安装方式（无需 npx，无需手动编译）
 
@@ -84,7 +84,7 @@ Or install directly via the Orca CLI:
 orca plugin install ahang008/orca-review-board
 ```
 
-Approve the listed local permissions with the `--approve` command printed by Orca, then press `Cmd+Option+R` (or click the status bar badge) to toggle the board.
+Approve the listed local permissions with the `--approve` command printed by Orca, then click the status bar badge to open the board (or press `Cmd+Option+R` to toggle the right sidebar).
 
 ## 开发与本地测试
 
