@@ -10,6 +10,8 @@ import {
   parseDelegatedLaunchPrompt,
   parseInterAgentPrompt,
   parseScopedSessionId,
+  pickOrcaComputerApp,
+  pickWorkspaceIdForSession,
   scopedSessionId,
   shouldFallbackToNextClickCandidate,
   shouldRetryClickWithRestoreWindow,
@@ -1653,5 +1655,35 @@ describe('review state machine', () => {
     assert.equal(enriched[0].host, 'studio-mac')
     assert.equal(enriched[0].botName, 'demo-bot')
     assert.equal(enriched[0].activeChildCount, 0)
+  })
+
+  test('pickOrcaComputerApp resolves the Orca desktop app on Windows/macOS and pickWorkspaceIdForSession matches local or folder workspaces', () => {
+    const apps = [
+      { name: 'Feishu', bundleId: 'Feishu', isRunning: true },
+      { name: 'Orca', bundleId: 'Orca', isRunning: true }
+    ]
+    assert.equal(pickOrcaComputerApp(apps, 'win32'), 'Orca')
+    assert.equal(pickOrcaComputerApp(apps, 'darwin'), 'com.stablyai.orca')
+    assert.equal(pickOrcaComputerApp([], 'win32'), 'Orca')
+
+    const workspaces = [
+      { id: 'identity:wt2:local:abc', name: 'main', project: 'demo', path: '/repo', hostId: 'local' }
+    ]
+    assert.equal(
+      pickWorkspaceIdForSession({ worktreeId: 'identity:wt2:local:abc', workspace: 'main', repo: 'demo' }, workspaces),
+      'identity:wt2:local:abc'
+    )
+    assert.equal(
+      pickWorkspaceIdForSession({ worktreeId: 'folder:remote-folder', workspace: 'demo-bot', repo: 'Bots' }, workspaces),
+      'folder:remote-folder'
+    )
+    assert.equal(
+      pickWorkspaceIdForSession({ worktreeId: 'remote::/path', workspace: 'other', repo: 'other' }, workspaces),
+      null
+    )
+
+    // Bot chat tabs show a summary suffix (`<title>, 支线聊天：…`) instead of `关闭选项卡`.
+    const botTabTree = '141 sortable 日常统筹主聊天, 支线聊天：与此 bot 讨论另一个话题'
+    assert.deepEqual(findChatElementInTree(botTabTree, '日常统筹主聊天'), { index: 141, via: 'tab' })
   })
 })

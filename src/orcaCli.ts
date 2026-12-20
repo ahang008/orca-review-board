@@ -13,12 +13,33 @@ export interface FocusNativeChatOptions {
 export interface OrcaCliAdapterOptions {
   /** Optional diagnostics sink (e.g. plugin worker logs); remote failures are logged here instead of surfacing as board errors. */
   log?: (message: string) => void
+  /** Optional bridge to the local Orca window's plugin host API (workspace.list / workspace.open). */
+  host?: OrcaCliHostBridge
+}
+
+export interface HostWorkspaceRow {
+  id: string
+  kind?: string
+  name: string
+  project?: string | null
+  path?: string
+  hostId?: string | null
+}
+
+/** Thin wrapper around `orca.host.call('workspace.list' | 'workspace.open')` injected by the worker. */
+export interface OrcaCliHostBridge {
+  listWorkspaces(): Promise<HostWorkspaceRow[]>
+  openWorkspace(workspaceId: string): Promise<void>
 }
 
 export interface OrcaCliAdapter {
   listSessions(): Promise<LiveSession[]>
   focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
-  focusBotChat(botName: string, sessionId: string, environment?: string): Promise<{ ok: boolean; error?: string }>
+  focusBotChat(
+    botName: string,
+    sessionId: string,
+    environment?: string
+  ): Promise<{ ok: boolean; focused?: boolean; error?: string }>
   focusNativeChatTab(
     title: string,
     options?: FocusNativeChatOptions
@@ -28,6 +49,55 @@ export interface OrcaCliAdapter {
 }
 
 const ORCA_BUNDLE_ID = 'com.stablyai.orca'
+
+/** Picks the Orca desktop app selector `orca computer ... --app` expects on this platform. */
+export function pickOrcaComputerApp(
+  apps: { name?: string; bundleId?: string; isRunning?: boolean }[],
+  platform: string = process.platform
+): string {
+  if (platform === 'darwin') return ORCA_BUNDLE_ID
+  const running = apps.filter((app) => app.isRunning !== false)
+  const exact =
+    running.find((app) => /^orca$/i.test((app.bundleId || '').trim())) ??
+    running.find((app) => /^orca$/i.test((app.name || '').trim()))
+  const fuzzy =
+    exact ??
+    running.find((app) => /orca/i.test(app.name || '') || /orca/i.test(app.bundleId || ''))
+  return ((fuzzy?.bundleId || fuzzy?.name || '').trim()) || 'Orca'
+}
+
+/**
+ * Chooses the `workspace.list` id to hand to `workspace.open` for a live session.
+ * Prefers an exact worktree/folder id, then project+name, then workspace name; bot home folders
+ * (including paired bots whose folder is not in this window's workspace.list) can be opened by `folder:<id>`.
+ */
+export function pickWorkspaceIdForSession(
+  session: Pick<LiveSession, 'worktreeId' | 'workspace' | 'repo'>,
+  workspaces: HostWorkspaceRow[]
+): string | null {
+  const wt = (session.worktreeId || '').trim()
+  const rows = workspaces.filter((w): w is HostWorkspaceRow => Boolean(w && w.id))
+  if (wt) {
+    const candidates = [wt]
+    if (wt.startsWith('folder:')) {
+      candidates.push(`folder:${wt.slice('folder:'.length)}`)
+    } else if (!wt.includes('::')) {
+      candidates.push(`folder:${wt}`)
+    }
+    for (const id of candidates) {
+      const hit = rows.find((w) => w.id === id)
+      if (hit) return hit.id
+    }
+  }
+  const byProject = rows.find(
+    (w) => w.name === session.workspace && Boolean(session.repo) && w.project === session.repo
+  )
+  if (byProject) return byProject.id
+  const byName = rows.find((w) => w.name === session.workspace)
+  if (byName) return byName.id
+  if (wt.startsWith('folder:')) return wt
+  return null
+}
 
 function resolveOrcaExecutable(): string {
   const fromEnv = process.env.ORCA_CLI_COMMAND
@@ -1108,6 +1178,7 @@ const MAX_LAUNCH_PROBES_PER_POLL = 4
 
 export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAdapter {
   const launchPromptCache = new Map<string, { promptKey: string; parsed: ParsedDelegatedLaunchPrompt | null }>()
+  let cachedComputerApp: string | null = null
   const log = (message: string): void => {
     // Diagnostics only: never let logging failures disturb session listing.
     try {
@@ -1119,6 +1190,16 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
     } catch {
       // ignore
     }
+  }
+
+  async function resolveComputerApp(): Promise<string> {
+    if (cachedComputerApp) return cachedComputerApp
+    const res = await runOrcaJson(['computer', 'list-apps', '--json'], 6000, tmpdir())
+    const apps = (
+      res.result as { apps?: { name?: string; bundleId?: string; isRunning?: boolean }[] } | null
+    )?.apps ?? []
+    cachedComputerApp = pickOrcaComputerApp(apps)
+    return cachedComputerApp
   }
 
   async function tryClickNativeChat(
@@ -1139,6 +1220,7 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
 
     const initialDelay = Math.max(0, options?.initialDelayMs ?? 0)
     if (initialDelay > 0) await sleep(initialDelay)
+    const computerApp = await resolveComputerApp()
 
     let lastClickError: string | undefined
     for (let attempt = 0; attempt < queries.length; attempt += 1) {
@@ -1149,7 +1231,7 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
           'computer',
           'get-app-state',
           '--app',
-          ORCA_BUNDLE_ID,
+          computerApp,
           `--query=${query}`,
           '--no-screenshot',
           '--json'
@@ -1170,7 +1252,7 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
           'computer',
           'click',
           '--app',
-          ORCA_BUNDLE_ID,
+          computerApp,
           '--element-index',
           String(hit.index),
           '--no-screenshot',
@@ -1448,7 +1530,11 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
       return result
     },
 
-    async focusBotChat(botName: string, sessionId: string, environment?: string): Promise<{ ok: boolean; error?: string }> {
+    async focusBotChat(
+      botName: string,
+      sessionId: string,
+      environment?: string
+    ): Promise<{ ok: boolean; focused?: boolean; error?: string }> {
       const bot = botName.trim()
       const bareId = bareSessionId(sessionId).replace(/^chat:/, '').replace(/^orca_session_id:/, '').trim()
       if (!bot || !bareId) return { ok: false, error: '缺少 bot 名称或会话编号' }
@@ -1462,10 +1548,10 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
         return { ok: false, error: res.error || '打开 bot 对话失败' }
       }
       const focused = (res.result as { focused?: boolean } | null)?.focused
-      if (focused === false) {
-        return { ok: false, error: 'bot 对话已打开但未获得焦点' }
-      }
-      return { ok: true }
+      // A headless paired Orca server (`orca serve`) has no desktop window to focus, so the CLI reports
+      // focused:false even though it opened/updated the chat tab. Treat that as "opened" and let callers
+      // show the workspace in the local window when possible.
+      return { ok: true, ...(focused === false ? { focused: false } : { focused: true }) }
     },
 
     async focusNativeChatTab(
@@ -1478,11 +1564,22 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
     async focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }> {
       const env = session.host ?? parseScopedSessionId(session.id).environment
       if (env) {
-        // Remote sessions: CLI focus where supported, never touch the local desktop window (computer click).
+        // Remote sessions: open the paired bot chat via `--environment`, then try to show that workspace
+        // in this local Orca window through the plugin host API (workspace.list / workspace.open), and
+        // finally focus the matching tab with `computer click` (which also runs against this local window).
+        // The remote Orca may be headless (`orca serve`), so a `focused:false` reply is expected there.
+        let remoteChatOpened = false
         if (session.botName) {
           const res = await this.focusBotChat(session.botName, session.id, env)
-          if (res.ok) return { ok: true, message: `已在 ${env} 的 Orca 中打开该 Bot 对话` }
-          log(`remote focusBotChat failed (${env}/${session.botName}/${session.id}): ${res.error || 'failed'}`)
+          remoteChatOpened = res.ok
+          if (res.ok && res.focused !== false) {
+            return { ok: true, message: `已在 ${env} 的 Orca 中打开该 Bot 对话` }
+          }
+          log(
+            `remote focusBotChat (${env}/${session.botName}/${session.id}): ${
+              res.ok ? 'opened but not focused (remote is headless or unfocused)' : res.error || 'failed'
+            }`
+          )
         }
         if (session.kind === 'terminal' && session.paneKey) {
           const list = await runOrcaJson(withEnvironment(['terminal', 'list', '--json'], env))
@@ -1491,8 +1588,64 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
             const hit = terms.find((t) => t.tabId && t.leafId && `${t.tabId}:${t.leafId}` === session.paneKey && t.handle)
             if (hit?.handle) {
               const sw = await runOrcaJson(withEnvironment(['terminal', 'switch', '--terminal', hit.handle, '--json'], env))
-              if (sw.ok) return { ok: true, message: `已在 ${env} 的 Orca 中打开该终端` }
+              if (sw.ok && !remoteChatOpened) {
+                return { ok: true, message: `已在 ${env} 的 Orca 中打开该终端` }
+              }
             }
+          }
+        }
+        // Show the workspace in the local Orca window when this window knows the workspace (or for bot home folders,
+        // which `workspace.open` resolves by `folder:<id>` even on paired hosts).
+        let openedLocally = false
+        const bridge = options?.host
+        if (bridge) {
+          try {
+            const workspaces = await bridge.listWorkspaces()
+            const workspaceId = pickWorkspaceIdForSession(session, workspaces)
+            if (workspaceId) {
+              await bridge.openWorkspace(workspaceId)
+              openedLocally = true
+              log(`remote workspace.open ok (${env}/${session.workspace} -> ${workspaceId})`)
+            } else {
+              log(
+                `remote workspace.open skipped (${env}/${session.workspace}): no matching workspace on this window (${
+                  workspaces.length
+                } listed)`
+              )
+            }
+          } catch (err) {
+            log(`remote workspace.open failed (${env}/${session.workspace}): ${(err as Error).message}`)
+          }
+        }
+        if (openedLocally) {
+          // After opening the workspace, try to click the opened remote chat tab (bot chats open creates/updates it
+          // in the local window too when the paired server runs as a local relay), matching either the live title or
+          // the bot name (bot chat tabs show the conversation/bot name).
+          const candidateTitles = [session.activityTitle, session.title, session.botName, session.workspace].filter(
+            (t, idx, arr): t is string => Boolean(t && t.trim()) && arr.indexOf(t) === idx
+          )
+          for (let i = 0; i < candidateTitles.length; i += 1) {
+            const jumped = await tryClickNativeChat(
+              candidateTitles[i],
+              i === 0 ? { initialDelayMs: 350 } : undefined
+            )
+            if (jumped.ok) {
+              return {
+                ok: true,
+                message: `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」`
+              }
+            }
+            log(
+              `remote focusNativeChatTab failed (${env}/${candidateTitles[i]}): ${
+                jumped.error || 'not found'
+              }`
+            )
+          }
+          return {
+            ok: true,
+            message: remoteChatOpened
+              ? `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」，请点击对应对话标签查看`
+              : `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」，请在其中查看「${session.title}」`
           }
         }
         if (session.worktreeId) {
@@ -1500,11 +1653,17 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
             ? session.worktreeId
             : `id:${session.worktreeId}`
           const act = await runOrcaJson(withEnvironment(['worktree', 'activate', '--worktree', wtSelector, '--json'], env))
-          if (act.ok) {
+          if (act.ok && !remoteChatOpened) {
             return {
               ok: true,
               message: `已通知 ${env} 的 Orca 打开工作区「${session.workspace}」，请在那边的 Orca 里查看「${session.title}」`
             }
+          }
+        }
+        if (remoteChatOpened) {
+          return {
+            ok: true,
+            message: `已在 ${env} 上打开该对话，但本机窗口无法切到它的工作区「${session.workspace}」；可在 Orca 的 ${env} 工作区里查看「${session.title}」`
           }
         }
         return { ok: false, message: `这是 ${env} 上的会话，请在 ${env} 的 Orca 窗口里查看「${session.title}」` }
@@ -1512,7 +1671,7 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
 
       if (session.botName) {
         const res = await this.focusBotChat(session.botName, session.id)
-        if (res.ok) return { ok: true }
+        if (res.ok && res.focused !== false) return { ok: true }
       }
       if (session.kind === 'terminal' && session.paneKey) {
         const list = await runOrcaJson(['terminal', 'list', '--json'])

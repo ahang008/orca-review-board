@@ -11,7 +11,7 @@ import type {
   LiveSession,
   WorkspaceScopeSetting
 } from './protocol'
-import { createOrcaCliAdapter, type OrcaCliAdapter } from './orcaCli'
+import { createOrcaCliAdapter, pickWorkspaceIdForSession, type OrcaCliAdapter, type OrcaCliHostBridge } from './orcaCli'
 import {
   buildCards,
   isWorkspaceHidden,
@@ -41,8 +41,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   activeStop?.()
   activeStop = null
 
-  const cli = injectedAdapter ?? createOrcaCliAdapter({ log: (message) => orca.log(message) })
   const isTestAdapter = injectedAdapter !== null
+  const hostBridge: OrcaCliHostBridge = {
+    async listWorkspaces() {
+      const listed = await orca.host.call('workspace.list')
+      return listed?.workspaces ?? []
+    },
+    async openWorkspace(workspaceId: string) {
+      await orca.host.call('workspace.open', { workspaceId })
+    }
+  }
+  const cli =
+    injectedAdapter ??
+    createOrcaCliAdapter({ log: (message) => orca.log(message), host: hostBridge })
 
   let liveSessions: LiveSession[] = []
   let focusedWorkspace: string | null = null
@@ -298,10 +309,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     // Never auto-complete on open: card stays in Review until user replies or confirms done.
     if (session.botName) {
       const botFocused = await cli.focusBotChat(session.botName, session.id, session.host)
-      if (botFocused.ok) {
+      if (botFocused.ok && botFocused.focused !== false) {
         return { ok: true }
       }
-      orca.log(`focusBotChat fallback (${session.botName}/${session.id}): ${botFocused.error || 'failed'}`)
+      orca.log(
+        `focusBotChat fallback (${session.botName}/${session.id}): ${
+          botFocused.ok ? 'opened but not focused' : botFocused.error || 'failed'
+        }`
+      )
     }
     if (session.kind === 'terminal') {
       const focused = await cli.focusSession(session)
@@ -309,15 +324,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     let openedWorkspace = false
     try {
-      const listed = await orca.host.call('workspace.list')
-      const target =
-        listed.workspaces.find((w) => w.id === session.worktreeId || w.id === `folder:${session.worktreeId}`) ??
-        listed.workspaces.find(
-          (w) => w.name === session.workspace && Boolean(session.repo) && w.project === session.repo
-        ) ??
-        listed.workspaces.find((w) => w.name === session.workspace)
-      if (target) {
-        await orca.host.call('workspace.open', { workspaceId: target.id })
+      const targetId = pickWorkspaceIdForSession(session, await hostBridge.listWorkspaces())
+      if (targetId) {
+        await hostBridge.openWorkspace(targetId)
         openedWorkspace = true
       }
     } catch (err) {

@@ -212,3 +212,50 @@ test('card.open routes bot sessions directly through native focusBotChat without
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
+
+test('card.open routes remote sessions through the paired CLI focusSession without local focus hacks', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'env:studio-mac/remote-201',
+        kind: 'chat',
+        agent: 'dsh',
+        rawState: 'done',
+        worktreeId: 'folder:remote-folder',
+        workspace: 'demo-bot',
+        repo: 'Bots',
+        paneKey: 'p-remote',
+        title: 'demo-bot',
+        botName: 'demo-bot',
+        host: 'studio-mac',
+        lastAssistantMessage: '远端任务已完成。',
+        updatedAt: 6000
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'folder:remote-folder', kind: 'folder', name: 'demo-bot', project: null, path: '/Users/demo/.orca/bots/demo-bot', branch: null, hostId: null }
+        ],
+        truncated: false
+      },
+      'workspace.open': { opened: true }
+    }
+  })
+  const worker = await mountWorker(workerModule, { host })
+  await worker.request('board.get', { refresh: true })
+  const res = await worker.request('card.open', { id: 'env:studio-mac/remote-201' })
+
+  assert.equal(res.ok, true)
+  assert.deepEqual(cli.focused, ['env:studio-mac/remote-201'])
+  assert.deepEqual(cli.focusedBots, [])
+  assert.deepEqual(cli.focusedTabs, [])
+  assert.equal(host.callsOf('workspace.open').length, 0)
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
