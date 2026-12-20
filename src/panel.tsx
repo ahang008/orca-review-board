@@ -66,6 +66,15 @@ function agentLabel(agent: string): string {
   return map[agent.toLowerCase()] || agent
 }
 
+/** Workspace selector key unique across hosts: local workspace names stay unchanged, remote ones are prefixed. */
+function workspaceKey(workspace: string, host?: string): string {
+  return host ? `${host}::${workspace}` : workspace
+}
+
+function workspaceLabel(workspace: string, host?: string): string {
+  return host ? `${workspace} · ${host}` : workspace
+}
+
 function syncScopeSetting(snap: BoardSnapshot): void {
   const nextScope = snap.settings.workspaceScope
   const prevScope = read(lastSettingsScope)
@@ -254,7 +263,7 @@ function ReviewCardView({
     >
       <Row justify="between" align="center" gap="xs">
         <Text weight="semibold" truncate>
-          {card.title}
+          {card.host ? `${card.title} · ${card.host}` : card.title}
         </Text>
         <Badge tone={card.needsDecision ? 'danger' : 'warning'}>
           {card.needsDecision ? '需你拍板' : '待审查'}
@@ -263,7 +272,7 @@ function ReviewCardView({
 
       <Row justify="between" align="center" gap="xs" wrap>
         <Text size="xs" muted>
-          {card.workspace} / {agentLabel(card.agent)}
+          {workspaceLabel(card.workspace, card.host)} / {agentLabel(card.agent)}
         </Text>
         {displayTime > 0 ? (
           <Text size="xs" muted>
@@ -380,13 +389,13 @@ function WorkingCardView({ card }: { card: ReviewCard }) {
     <Box direction="column" gap="xs" padding="sm" border radius="md" background="muted">
       <Row justify="between" align="center" gap="xs">
         <Text weight="medium" truncate>
-          {card.title}
+          {card.host ? `${card.title} · ${card.host}` : card.title}
         </Text>
         <Badge tone="accent">{statusLabel}</Badge>
       </Row>
       <Row justify="between" align="center" gap="xs" wrap>
         <Text size="xs" muted>
-          {card.workspace} / {agentLabel(card.agent)}
+          {workspaceLabel(card.workspace, card.host)} / {agentLabel(card.agent)}
           {card.updatedAt > 0 ? ' / ' : ''}
           {card.updatedAt > 0 ? <RelativeTime at={card.updatedAt} muted /> : null}
         </Text>
@@ -442,7 +451,7 @@ export default function Panel() {
       if (w.reviewCount > 0) stats.push(`待审 ${w.reviewCount}`)
       if (w.workingCount > 0) stats.push(`运行 ${w.workingCount}`)
       const suffix = stats.length > 0 ? `（${stats.join(' / ')}）` : ''
-      return { value: w.name, label: `${w.name}${suffix}` }
+      return { value: workspaceKey(w.name, w.host), label: `${workspaceLabel(w.name, w.host)}${suffix}` }
     })
   ]
 
@@ -454,9 +463,17 @@ export default function Panel() {
       : validFilter === ALL_WORKSPACES
         ? null
         : validFilter
+  const effectiveWorkspaceOption = effectiveWorkspace
+    ? data.workspaces.find((w) => workspaceKey(w.name, w.host) === effectiveWorkspace)
+    : undefined
+  const effectiveWorkspaceLabel = effectiveWorkspace
+    ? effectiveWorkspaceOption
+      ? workspaceLabel(effectiveWorkspaceOption.name, effectiveWorkspaceOption.host)
+      : effectiveWorkspace
+    : null
 
   const visibleCards = effectiveWorkspace
-    ? data.cards.filter((c) => c.workspace === effectiveWorkspace)
+    ? data.cards.filter((c) => workspaceKey(c.workspace, c.host) === effectiveWorkspace)
     : data.cards
 
   const reviewCards = visibleCards.filter((c) => c.bucket === 'review')
@@ -518,7 +535,7 @@ export default function Panel() {
         {reviewCards.length === 0 ? (
           <EmptyState
             icon="check"
-            title={effectiveWorkspace ? `「${effectiveWorkspace}」暂无待审查` : '暂无待审查对话'}
+            title={effectiveWorkspaceLabel ? `「${effectiveWorkspaceLabel}」暂无待审查` : '暂无待审查对话'}
             description={
               effectiveWorkspace && data.counts.review > 0
                 ? `其他工作区还有 ${data.counts.review} 条待审查对话。`
@@ -582,7 +599,7 @@ export default function Panel() {
                           {card.title}
                         </Text>
                         <Text size="xs" muted>
-                          {card.workspace} / {agentLabel(card.agent)}
+                          {workspaceLabel(card.workspace, card.host)} / {agentLabel(card.agent)}
                         </Text>
                       </Stack>
                       <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => handleReopen(card.id)}>

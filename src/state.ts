@@ -813,6 +813,7 @@ export function buildCards(
       repo: s.repo,
       paneKey: s.paneKey,
       title: s.title || s.workspace || '未命名对话',
+      ...(s.host ? { host: s.host } : {}),
       replyPreview: compactReply(s.lastAssistantMessage),
       updatedAt: s.updatedAt,
       reviewSinceAt: rec?.reviewSinceAt ?? null,
@@ -822,6 +823,7 @@ export function buildCards(
     const ws = wsMap.get(s.workspace) ?? {
       name: s.workspace,
       repo: s.repo,
+      ...(s.host ? { host: s.host } : {}),
       reviewCount: 0,
       workingCount: 0
     }

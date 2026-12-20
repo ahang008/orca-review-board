@@ -49,6 +49,8 @@ export interface LiveSession {
   lastIncomingDelegationAt?: number
   /** Display name of the live Bot or upstream coordinator reviewing this session's delegated turn. */
   delegatedReviewerName?: string
+  /** Remote paired environment name (e.g. `studio-mac`) when this session comes from another Orca host; undefined for local sessions. */
+  host?: string
 }
 
 export interface ReviewCard {
@@ -70,6 +72,8 @@ export interface ReviewCard {
   updatedAt: number
   reviewSinceAt: number | null
   completedAt: number | null
+  /** Remote paired environment name (e.g. `studio-mac`); undefined for locally hosted sessions. */
+  host?: string
 }
 
 export interface WorkspaceOption {
@@ -77,6 +81,8 @@ export interface WorkspaceOption {
   repo: string
   reviewCount: number
   workingCount: number
+  /** Remote paired environment name (e.g. `studio-mac`); undefined for local workspaces. */
+  host?: string
 }
 
 export interface BoardSettingsView {

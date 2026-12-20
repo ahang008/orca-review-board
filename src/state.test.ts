@@ -6,10 +6,14 @@ import {
   findChatElementInTree,
   findChatElementsInTree,
   formatSessionRef,
+  parseRemoteEnvironmentNames,
   parseDelegatedLaunchPrompt,
   parseInterAgentPrompt,
+  parseScopedSessionId,
+  scopedSessionId,
   shouldFallbackToNextClickCandidate,
-  shouldRetryClickWithRestoreWindow
+  shouldRetryClickWithRestoreWindow,
+  withEnvironment
 } from './orcaCli'
 import {
   buildCards,
@@ -1583,5 +1587,71 @@ describe('review state machine', () => {
     assert.equal(swParsed?.fromStructWorkerHandle, 'structworker_80000001-aaaa-4aaa-8aaa-000000000003')
     const dispParsed = parseInterAgentPrompt('──── From: DISPATCH (dispatch:ctx_sub_latest) (handoff) ──── hi')
     assert.equal(dispParsed?.fromDispatchHandle, 'dispatch:ctx_sub_latest')
+  })
+
+  test('remote environment helpers scope ids, parse env list, and append --environment flags', () => {
+    assert.equal(scopedSessionId('abc-123'), 'abc-123')
+    assert.equal(scopedSessionId('abc-123', 'local'), 'abc-123')
+    assert.equal(scopedSessionId('abc-123', 'studio-mac'), 'env:studio-mac/abc-123')
+    assert.deepEqual(parseScopedSessionId('abc-123'), { rawId: 'abc-123' })
+    assert.deepEqual(parseScopedSessionId('env:studio-mac/abc-123'), { environment: 'studio-mac', rawId: 'abc-123' })
+    assert.equal(formatSessionRef('env:studio-mac/abc-123'), 'orca_session_id:abc-123')
+    assert.deepEqual(withEnvironment(['agent', 'list', '--json'], undefined), ['agent', 'list', '--json'])
+    assert.deepEqual(withEnvironment(['agent', 'list', '--json'], 'studio-mac'), [
+      'agent',
+      'list',
+      '--json',
+      '--environment',
+      'studio-mac'
+    ])
+    assert.deepEqual(
+      parseRemoteEnvironmentNames({
+        environments: [
+          { name: 'local' },
+          { name: 'studio-mac' },
+          { name: '' },
+          { name: 'studio-mac' },
+          { name: ' win-box ' }
+        ]
+      }),
+      ['studio-mac', 'win-box']
+    )
+  })
+
+  test('remote sessions keep their host tag through per-environment hierarchy enrichment', () => {
+    const remoteSessions: LiveSession[] = [
+      session({
+        id: 'env:studio-mac/11111111-1111-4111-8111-111111111111',
+        worktreeId: 'folder:22222222-2222-4222-8222-222222222222',
+        workspace: 'demo-bot',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-11111111-1111-4111-8111-111111111111:conv-1',
+        host: 'studio-mac'
+      })
+    ]
+    const enriched = applyWorktreeHierarchy(
+      remoteSessions,
+      [
+        {
+          worktreeId: 'folder:22222222-2222-4222-8222-222222222222',
+          repo: 'Bots',
+          bot: 'demo-bot',
+          displayName: 'demo-bot',
+          agents: [
+            {
+              orcaSessionId: '11111111-1111-4111-8111-111111111111',
+              paneKey: 'structured-agent-session-11111111-1111-4111-8111-111111111111:conv-1',
+              state: 'done',
+              children: []
+            }
+          ]
+        }
+      ],
+      [],
+      Date.now() - 1000
+    )
+    assert.equal(enriched[0].host, 'studio-mac')
+    assert.equal(enriched[0].botName, 'demo-bot')
+    assert.equal(enriched[0].activeChildCount, 0)
   })
 })

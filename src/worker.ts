@@ -41,7 +41,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   activeStop?.()
   activeStop = null
 
-  const cli = injectedAdapter ?? createOrcaCliAdapter()
+  const cli = injectedAdapter ?? createOrcaCliAdapter({ log: (message) => orca.log(message) })
   const isTestAdapter = injectedAdapter !== null
 
   let liveSessions: LiveSession[] = []
@@ -290,9 +290,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (refreshedAt === 0) await serial(() => refreshInternal(false))
     const session = liveSessions.find((s) => s.id === id)
     if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+    // Remote paired-environment sessions cannot be focused through this machine's desktop window:
+    // route every action through the paired CLI only (no local workspace.open / computer click).
+    if (session.host) {
+      return cli.focusSession(session)
+    }
     // Never auto-complete on open: card stays in Review until user replies or confirms done.
     if (session.botName) {
-      const botFocused = await cli.focusBotChat(session.botName, session.id)
+      const botFocused = await cli.focusBotChat(session.botName, session.id, session.host)
       if (botFocused.ok) {
         return { ok: true }
       }
