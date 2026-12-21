@@ -11,7 +11,14 @@ import type {
   LiveSession,
   WorkspaceScopeSetting
 } from './protocol'
-import { createOrcaCliAdapter, pickWorkspaceIdForSession, type OrcaCliAdapter, type OrcaCliHostBridge } from './orcaCli'
+import {
+  buildChatFocusCandidates,
+  createOrcaCliAdapter,
+  pickWorkspaceIdForSession,
+  sessionDisplayTitle,
+  type OrcaCliAdapter,
+  type OrcaCliHostBridge
+} from './orcaCli'
 import {
   buildCards,
   isWorkspaceHidden,
@@ -334,9 +341,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     if (session.kind === 'chat') {
-      const candidateTitles = [session.title, session.activityTitle].filter(
-        (t, i, arr): t is string => Boolean(t && t.trim()) && arr.indexOf(t) === i
-      )
+      const candidateTitles = buildChatFocusCandidates(session)
       for (let i = 0; i < candidateTitles.length; i += 1) {
         const candidate = candidateTitles[i]
         // Give Orca's renderer a brief settle delay after switching workspaces so the new tab bar mounts before snapshot.
@@ -349,12 +354,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         orca.log(`focusNativeChatTab fallback (${candidate}): ${tabFocus.error || 'not found'}`)
       }
+      orca.log(`focusNativeChatTab candidates exhausted: ${candidateTitles.join(' | ') || '(none)'}`)
     }
 
     if (openedWorkspace) {
       return {
         ok: true,
-        message: `已切到工作区「${session.workspace}」，点击「${session.title}」即可继续`
+        message: `已切到工作区「${session.workspace}」，点击「${sessionDisplayTitle(session)}」即可继续`
       }
     }
     return cli.focusSession(session)

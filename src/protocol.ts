@@ -23,6 +23,8 @@ export interface LiveSession {
   botName?: string
   /** Activity/tab title reported by Orca worktree ps (may differ from conversationName on Bot home chats). */
   activityTitle?: string
+  /** Real chat title resolved from `orca bot chats` (the tab label; `Home` for a Bot's home chat). */
+  chatTitle?: string
   /** Latest prompt text that triggered this session's current/last turn (from worktree ps). */
   prompt?: string
   /** Epoch ms when the current rawState began (from worktree ps `stateStartedAt`). */
@@ -74,6 +76,8 @@ export interface ReviewCard {
   completedAt: number | null
   /** Remote paired environment name (e.g. `studio-mac`); undefined for locally hosted sessions. */
   host?: string
+  /** Real chat title resolved from `orca bot chats` for Bot chats. */
+  chatTitle?: string
 }
 
 export interface WorkspaceOption {

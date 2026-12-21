@@ -238,6 +238,8 @@ export function findChatElementsInTree(
   const closePattern = new RegExp(`(?:关闭选项卡|Close tab)\\s+${escaped}\\s*$`, 'i')
   const tabPrefixPattern = new RegExp(`(?:^|\\s)${escaped}\\s+(?:关闭选项卡|Close tab)(?:\\s|$)`, 'i')
   const homeTabPattern = new RegExp(`(?:^|\\s)${escaped},\\s*(?:主聊天|Home Chat)`, 'i')
+  // Bot side chats render as `<title>, 支线聊天：与此 bot 讨论另一个话题` instead of `关闭选项卡`.
+  const botTabSummaryPattern = new RegExp(`(?:^|\\s)${escaped},\\s*(?:支线聊天|Side chat)`, 'i')
   const sidebarPattern = new RegExp(`(?:^|\\s|Text:\\s*)${escaped}\\s+-\\s+`)
   const sidebarBarePattern = new RegExp(`(?:^|\\s|Text:\\s*)${escaped}(?:\\s|$|,)`)
 
@@ -272,11 +274,16 @@ export function findChatElementsInTree(
     if (tabMatch) {
       const idx = Number(tabMatch[1])
       const label = tabMatch[2]
-      if (closePattern.test(label) || tabPrefixPattern.test(label) || homeTabPattern.test(label)) {
+      if (
+        closePattern.test(label) ||
+        tabPrefixPattern.test(label) ||
+        homeTabPattern.test(label) ||
+        botTabSummaryPattern.test(label)
+      ) {
         exactTabs.push(idx)
         continue
       }
-      const isTabChrome = /(关闭选项卡|Close tab|主聊天|Home Chat)/i.test(label)
+      const isTabChrome = /(关闭选项卡|Close tab|主聊天|Home Chat|支线聊天|Side chat)/i.test(label)
       if (label.includes(cleanTitle) && isTabChrome) {
         fallbackTabs.push(idx)
       } else if (shortPrefix12 && label.includes(shortPrefix12) && isTabChrome) {
@@ -562,6 +569,91 @@ export function parseRemoteEnvironmentNames(raw: unknown): string[] {
     names.push(name)
   }
   return names
+}
+
+export type RawBotChatRow = {
+  id?: string | null
+  title?: string | null
+  home?: boolean
+  closed?: boolean
+}
+
+/**
+ * Maps `orca bot chats` rows (keyed by their chat/session id) to scoped session ids:
+ * remote rows become `env:<environment>/<id>` while local rows keep their bare id.
+ */
+export function buildBotChatTitleMap(
+  chats: readonly RawBotChatRow[],
+  environment?: string | null
+): Map<string, string> {
+  const titles = new Map<string, string>()
+  for (const chat of chats ?? []) {
+    const rawId = bareSessionId(chat?.id)
+    const title = (chat?.title || '').trim()
+    if (!rawId || !title) continue
+    titles.set(scopedSessionId(rawId, environment), title)
+  }
+  return titles
+}
+
+/** Attaches real bot chat titles (`chatTitle`) to sessions, keeping the original `title` as fallback. */
+export function applyBotChatTitles(
+  sessions: readonly LiveSession[],
+  chats: readonly RawBotChatRow[],
+  environment?: string | null
+): LiveSession[] {
+  const titles = buildBotChatTitleMap(chats, environment)
+  if (titles.size === 0) return [...sessions]
+  return sessions.map((session) => {
+    const chatTitle = titles.get(session.id)
+    return chatTitle ? { ...session, chatTitle } : session
+  })
+}
+
+/** Real bot chat title usable as display label (Home is generic, so callers fall back to the bot/workspace name). */
+export function botChatLabel(chatTitle: string | null | undefined): string {
+  const clean = (chatTitle || '').trim()
+  if (!clean || /^home$/i.test(clean)) return ''
+  return clean
+}
+
+/** Human-readable session label: real chat title when known, else original title/workspace fallback. */
+export function sessionDisplayTitle(
+  session: Pick<LiveSession, 'chatTitle' | 'title' | 'workspace'>
+): string {
+  const chatTitle = botChatLabel(session.chatTitle)
+  if (chatTitle) return chatTitle
+  return (session.title || session.workspace || '未命名对话').trim()
+}
+
+/**
+ * Ordered, case-insensitively deduped tab-title candidates for "open session":
+ * real chat title first, then activity title, original title, bot name, and workspace fallback.
+ * Home chats are listed as `Home` in `orca bot chats` but their tab reads `主聊天` in the UI.
+ */
+export function buildChatFocusCandidates(
+  session: Pick<LiveSession, 'chatTitle' | 'activityTitle' | 'title' | 'botName' | 'workspace'>
+): string[] {
+  const out: string[] = []
+  const push = (value: string | undefined): void => {
+    const trimmed = (value || '').trim()
+    if (!trimmed) return
+    if (out.some((existing) => existing.toLowerCase() === trimmed.toLowerCase())) return
+    out.push(trimmed)
+  }
+  const chatTitle = (session.chatTitle || '').trim()
+  if (/^home$/i.test(chatTitle)) {
+    push('主聊天')
+    push('Home Chat')
+    push('Home')
+  } else {
+    push(chatTitle)
+  }
+  push(session.activityTitle)
+  push(session.title)
+  push(session.botName)
+  push(session.workspace)
+  return out
 }
 
 function isDynamicOrchestrationHandle(handle: string): boolean {
@@ -1173,6 +1265,37 @@ export function applyWorktreeHierarchy(
   })
 }
 
+type RawBotListRow = {
+  name?: string | null
+  server?: { name?: string | null; on?: string | null } | null
+}
+
+/** Collects the bot names that may own sessions in an environment (local bot list, worktree ps, and sessions). */
+function collectBotNamesForEnv(
+  envName: string | undefined,
+  sessions: readonly LiveSession[],
+  meta: EnvMeta,
+  botList: readonly RawBotListRow[]
+): string[] {
+  const names: string[] = []
+  const push = (value: string | null | undefined): void => {
+    const name = (value || '').trim()
+    if (!name) return
+    if (names.some((existing) => existing.toLowerCase() === name.toLowerCase())) return
+    names.push(name)
+  }
+  for (const bot of botList) {
+    const serverName = (bot.server?.name || bot.server?.on || '').trim()
+    if (envName ? serverName === envName : !serverName) push(bot.name)
+  }
+  for (const w of meta.worktrees) {
+    const worktreeBot = (w.bot || '').trim() || (w.repo === 'Bots' ? (w.displayName || '').trim() : '')
+    push(worktreeBot)
+  }
+  for (const s of sessions) push(s.botName)
+  return names
+}
+
 const LAUNCH_PROBE_RECENT_WINDOW_MS = 15 * 60 * 1000
 const MAX_LAUNCH_PROBES_PER_POLL = 4
 
@@ -1395,17 +1518,59 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
     )
   }
 
+  /** Fetches real chat titles for every bot in an environment (one `bot chats --all` call per bot, parallel). */
+  async function attachBotChatTitles(
+    envName: string | undefined,
+    sessions: LiveSession[],
+    meta: EnvMeta,
+    botList: readonly RawBotListRow[],
+    knownBotNames: readonly string[] = []
+  ): Promise<LiveSession[]> {
+    const botNames = collectBotNamesForEnv(envName, sessions, meta, botList)
+    for (const name of knownBotNames) {
+      if (name && !botNames.some((existing) => existing.toLowerCase() === name.toLowerCase())) {
+        botNames.push(name)
+      }
+    }
+    if (botNames.length === 0) return sessions
+    const results = await Promise.all(
+      botNames.map(async (botName) => {
+        const res = await runOrcaJson(
+          withEnvironment(['bot', 'chats', '--bot', botName, '--all', '--json'], envName),
+          10000,
+          tmpdir()
+        )
+        if (!res.ok) {
+          log(`bot chats failed (${envName ?? 'local'}/${botName}): ${res.error || 'unknown error'}`)
+          return { botName, chats: [] as RawBotChatRow[] }
+        }
+        const chats = ((res.result as { chats?: RawBotChatRow[] } | null)?.chats ?? []) as RawBotChatRow[]
+        return { botName, chats }
+      })
+    )
+    let next = sessions
+    for (const { chats } of results) {
+      if (chats.length === 0) continue
+      next = applyBotChatTitles(next, chats, envName)
+    }
+    return next
+  }
+
   return {
     async listSessions(): Promise<LiveSession[]> {
-      const [localData, envRes] = await Promise.all([
+      const [localData, envRes, botListRes] = await Promise.all([
         fetchEnvironmentData(),
-        runOrcaJson(['environment', 'list', '--json'])
+        runOrcaJson(['environment', 'list', '--json']),
+        runOrcaJson(['bot', 'list', '--json'])
       ])
       if (!localData.listRes.ok) throw new Error(localData.listRes.error || '读取对话列表失败')
       if (!localData.psRes.ok) throw new Error(localData.psRes.error || '读取后台子任务状态失败')
 
       const localSessions = buildSessionsFromList(localData.listRes)
       const localMeta = collectMeta(localData)
+      const localBotList = botListRes.ok
+        ? (((botListRes.result as { bots?: RawBotListRow[] } | null)?.bots ?? []) as RawBotListRow[])
+        : []
 
       // Saved remote environments are queried in parallel; any failure is logged and skipped without affecting the rest.
       let remoteEnvNames: string[] = []
@@ -1415,18 +1580,34 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
         log(`environment list failed: ${envRes.error || 'unknown error'}`)
       }
 
-      const remoteEntries: { envName: string; sessions: LiveSession[]; meta: EnvMeta }[] = []
+      const remoteEntries: {
+        envName: string
+        sessions: LiveSession[]
+        meta: EnvMeta
+        botList: RawBotListRow[]
+      }[] = []
       const remoteResults = await Promise.all(
         remoteEnvNames.map(async (envName) => {
           try {
-            const data = await fetchEnvironmentData(envName)
+            const [data, remoteBotListRes] = await Promise.all([
+              fetchEnvironmentData(envName),
+              runOrcaJson(withEnvironment(['bot', 'list', '--json'], envName))
+            ])
             if (!data.listRes.ok) {
               throw new Error(data.listRes.error || '读取远程对话列表失败')
             }
             if (!data.psRes.ok) {
               throw new Error(data.psRes.error || '读取远程后台子任务状态失败')
             }
-            return { envName, sessions: buildSessionsFromList(data.listRes, envName), meta: collectMeta(data) }
+            const botList = remoteBotListRes.ok
+              ? (((remoteBotListRes.result as { bots?: RawBotListRow[] } | null)?.bots ?? []) as RawBotListRow[])
+              : []
+            return {
+              envName,
+              sessions: buildSessionsFromList(data.listRes, envName),
+              meta: collectMeta(data),
+              botList
+            }
           } catch (err) {
             log(`remote environment ${envName} skipped: ${(err as Error).message || 'unknown error'}`)
             return null
@@ -1498,36 +1679,59 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
         }
       }
 
-      if (launchDelegations.size === 0) return initialEnriched
+      let enrichedResult: LiveSession[] = initialEnriched
+      if (launchDelegations.size > 0) {
+        // Re-enrich only environments that actually detected a launch delegation.
+        const localLaunch = new Map<string, ParsedDelegatedLaunchPrompt>()
+        const remoteLaunchByEnv = new Map<string, Map<string, ParsedDelegatedLaunchPrompt>>()
+        for (const [sid, parsed] of launchDelegations.entries()) {
+          const { environment } = parseScopedSessionId(sid)
+          if (!environment) {
+            localLaunch.set(bareSessionId(sid), parsed)
+          } else {
+            const envMap = remoteLaunchByEnv.get(environment) ?? new Map<string, ParsedDelegatedLaunchPrompt>()
+            envMap.set(bareSessionId(sid), parsed)
+            remoteLaunchByEnv.set(environment, envMap)
+          }
+        }
+        const result: LiveSession[] = []
+        if (localLaunch.size > 0) {
+          result.push(...enrichOne(undefined, localSessions, localMeta, nowMs, localLaunch))
+        } else {
+          result.push(...localEnriched)
+        }
+        for (const entry of remoteEntries) {
+          const envLaunch = remoteLaunchByEnv.get(entry.envName)
+          if (!envLaunch || envLaunch.size === 0) {
+            result.push(...(remoteEnriched.get(entry.envName) ?? []))
+          } else {
+            result.push(...enrichOne(entry.envName, entry.sessions, entry.meta, nowMs, envLaunch))
+          }
+        }
+        enrichedResult = result
+      }
 
-      // Re-enrich only environments that actually detected a launch delegation.
-      const localLaunch = new Map<string, ParsedDelegatedLaunchPrompt>()
-      const remoteLaunchByEnv = new Map<string, Map<string, ParsedDelegatedLaunchPrompt>>()
-      for (const [sid, parsed] of launchDelegations.entries()) {
-        const { environment } = parseScopedSessionId(sid)
-        if (!environment) {
-          localLaunch.set(bareSessionId(sid), parsed)
-        } else {
-          const envMap = remoteLaunchByEnv.get(environment) ?? new Map<string, ParsedDelegatedLaunchPrompt>()
-          envMap.set(bareSessionId(sid), parsed)
-          remoteLaunchByEnv.set(environment, envMap)
-        }
-      }
-      const result: LiveSession[] = []
-      if (localLaunch.size > 0) {
-        result.push(...enrichOne(undefined, localSessions, localMeta, nowMs, localLaunch))
-      } else {
-        result.push(...localEnriched)
-      }
-      for (const entry of remoteEntries) {
-        const envLaunch = remoteLaunchByEnv.get(entry.envName)
-        if (!envLaunch || envLaunch.size === 0) {
-          result.push(...(remoteEnriched.get(entry.envName) ?? []))
-        } else {
-          result.push(...enrichOne(entry.envName, entry.sessions, entry.meta, nowMs, envLaunch))
-        }
-      }
-      return result
+      // Resolve real bot chat titles for local and remote bot sessions (one cached `bot chats --all` per bot).
+      const activeRemoteEnvNames = remoteEntries.map((entry) => entry.envName)
+      const remoteMetaByEnv = new Map(remoteEntries.map((entry) => [entry.envName, entry.meta]))
+      const withTitles = await Promise.all([
+        attachBotChatTitles(
+          undefined,
+          enrichedResult.filter((s) => !s.host),
+          localMeta,
+          localBotList
+        ),
+        ...activeRemoteEnvNames.map((envName) => {
+          const meta = remoteMetaByEnv.get(envName) ?? { worktrees: [], inboxMessages: [], workers: [], runs: [] }
+          return attachBotChatTitles(
+            envName,
+            enrichedResult.filter((s) => s.host === envName),
+            meta,
+            remoteEntries.find((entry) => entry.envName === envName)?.botList ?? localBotList
+          )
+        })
+      ])
+      return withTitles.flat()
     },
 
     async focusBotChat(
@@ -1618,21 +1822,21 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
           }
         }
         if (openedLocally) {
-          // After opening the workspace, try to click the opened remote chat tab (bot chats open creates/updates it
-          // in the local window too when the paired server runs as a local relay), matching either the live title or
-          // the bot name (bot chat tabs show the conversation/bot name).
-          const candidateTitles = [session.activityTitle, session.title, session.botName, session.workspace].filter(
-            (t, idx, arr): t is string => Boolean(t && t.trim()) && arr.indexOf(t) === idx
-          )
+          // After opening the workspace, click the matching chat tab in the local window. Prefer the real chat
+          // title from `orca bot chats` so several chats of the same bot do not all match the generic bot name.
+          const candidateTitles = buildChatFocusCandidates(session)
           for (let i = 0; i < candidateTitles.length; i += 1) {
             const jumped = await tryClickNativeChat(
               candidateTitles[i],
               i === 0 ? { initialDelayMs: 350 } : undefined
             )
             if (jumped.ok) {
+              log(
+                `remote focusNativeChatTab ok (${env}/${candidateTitles[i]} via ${jumped.via || 'tab'})`
+              )
               return {
                 ok: true,
-                message: `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」`
+                message: `已在本机 Orca 切到 ${env} 的会话「${candidateTitles[i]}」`
               }
             }
             log(
@@ -1641,11 +1845,18 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
               }`
             )
           }
+          log(
+            `remote focusNativeChatTab candidates exhausted (${env}): ${candidateTitles.join(' | ') || '(none)'}`
+          )
           return {
             ok: true,
             message: remoteChatOpened
-              ? `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」，请点击对应对话标签查看`
-              : `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」，请在其中查看「${session.title}」`
+              ? `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」，但未定位到会话「${sessionDisplayTitle(
+                  session
+                )}」的标签，请手动点击对应对话标签查看`
+              : `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」，请在其中查看「${sessionDisplayTitle(
+                  session
+                )}」`
           }
         }
         if (session.worktreeId) {

@@ -1,7 +1,10 @@
 import { assert, describe, test } from 'orca/testing'
 import type { LiveSession } from './protocol'
 import {
+  applyBotChatTitles,
   applyWorktreeHierarchy,
+  buildBotChatTitleMap,
+  buildChatFocusCandidates,
   extractSessionIdFromPaneKey,
   findChatElementInTree,
   findChatElementsInTree,
@@ -13,6 +16,7 @@ import {
   pickOrcaComputerApp,
   pickWorkspaceIdForSession,
   scopedSessionId,
+  sessionDisplayTitle,
   shouldFallbackToNextClickCandidate,
   shouldRetryClickWithRestoreWindow,
   withEnvironment
@@ -1685,5 +1689,86 @@ describe('review state machine', () => {
     // Bot chat tabs show a summary suffix (`<title>, 支线聊天：…`) instead of `关闭选项卡`.
     const botTabTree = '141 sortable 日常统筹主聊天, 支线聊天：与此 bot 讨论另一个话题'
     assert.deepEqual(findChatElementInTree(botTabTree, '日常统筹主聊天'), { index: 141, via: 'tab' })
+  })
+
+  test('bot chat titles map to scoped session ids and drive focus candidates and duplicate tab matching', () => {
+    const remoteChats = [
+      { id: '11111111-1111-4111-8111-111111111111', title: '调研短信/来电转发飞书方案', home: false, closed: false },
+      { id: '22222222-2222-4222-8222-222222222222', title: 'Home', home: true, closed: false },
+      { id: '33333333-3333-4333-8333-333333333333', title: '', home: false, closed: false }
+    ]
+    const titleMap = buildBotChatTitleMap(remoteChats, 'studio-mac')
+    assert.equal(
+      titleMap.get('env:studio-mac/11111111-1111-4111-8111-111111111111'),
+      '调研短信/来电转发飞书方案'
+    )
+    assert.equal(titleMap.get('env:studio-mac/22222222-2222-4222-8222-222222222222'), 'Home')
+    assert.equal(titleMap.size, 2)
+    assert.equal(buildBotChatTitleMap(remoteChats, undefined).get('11111111-1111-4111-8111-111111111111'), '调研短信/来电转发飞书方案')
+
+    // Remote bot sessions (all titled `demo-bot` by agent list) get their real chat title attached.
+    const remoteSessions: LiveSession[] = [
+      session({
+        id: 'env:studio-mac/11111111-1111-4111-8111-111111111111',
+        title: 'demo-bot',
+        workspace: 'demo-bot',
+        botName: 'demo-bot',
+        host: 'studio-mac'
+      }),
+      session({
+        id: 'env:studio-mac/22222222-2222-4222-8222-222222222222',
+        title: 'demo-bot',
+        workspace: 'demo-bot',
+        botName: 'demo-bot',
+        host: 'studio-mac'
+      }),
+      session({ id: 'env:studio-mac/99999999-9999-4999-8999-999999999999', title: 'demo-bot', workspace: 'demo-bot', botName: 'demo-bot', host: 'studio-mac' })
+    ]
+    const withTitles = applyBotChatTitles(remoteSessions, remoteChats, 'studio-mac')
+    assert.equal(withTitles[0].chatTitle, '调研短信/来电转发飞书方案')
+    assert.equal(withTitles[0].title, 'demo-bot')
+    assert.equal(withTitles[1].chatTitle, 'Home')
+    assert.equal(withTitles[2].chatTitle, undefined)
+
+    // Candidate order: real chat title first, deduped fallbacks (activityTitle, title, botName, workspace).
+    assert.deepEqual(
+      buildChatFocusCandidates({
+        chatTitle: '调研短信/来电转发飞书方案',
+        activityTitle: '',
+        title: 'demo-bot',
+        botName: 'demo-bot',
+        workspace: 'demo-bot'
+      }),
+      ['调研短信/来电转发飞书方案', 'demo-bot']
+    )
+    // Home maps to the UI label `主聊天` first, keeping `Home` as fallback.
+    assert.deepEqual(
+      buildChatFocusCandidates({ chatTitle: 'Home', title: 'demo-bot', botName: 'demo-bot', workspace: 'demo-bot' }),
+      ['主聊天', 'Home Chat', 'Home', 'demo-bot']
+    )
+    // Without a chat title, old fallback order is preserved.
+    assert.deepEqual(
+      buildChatFocusCandidates({
+        title: '登录鉴权中间件重构',
+        activityTitle: '接口迁移',
+        botName: undefined,
+        workspace: '后端接口服务'
+      }),
+      ['接口迁移', '登录鉴权中间件重构', '后端接口服务']
+    )
+    assert.equal(sessionDisplayTitle({ chatTitle: '调研短信/来电转发飞书方案', title: 'demo-bot', workspace: 'demo-bot' }), '调研短信/来电转发飞书方案')
+    assert.equal(sessionDisplayTitle({ chatTitle: 'Home', title: 'demo-bot', workspace: 'demo-bot' }), 'demo-bot')
+    assert.equal(sessionDisplayTitle({ title: '', workspace: 'demo-bot' }), 'demo-bot')
+
+    // Several tabs share the generic `demo-bot` title; the real chat title selects the exact tab,
+    // and matching a generic name returns all duplicate tab candidates (already ordered by index).
+    const duplicateTabs = [
+      '131 sortable demo-bot 关闭选项卡 demo-bot',
+      '137 sortable 调研短信/来电转发飞书方案, 支线聊天：与此 bot 讨论另一个话题',
+      '143 sortable 启动好了跟我说, 支线聊天：与此 bot 讨论另一个话题'
+    ].join('\n')
+    assert.deepEqual(findChatElementInTree(duplicateTabs, '调研短信/来电转发飞书方案'), { index: 137, via: 'tab' })
+    assert.deepEqual(findChatElementsInTree(duplicateTabs, 'demo-bot'), [{ index: 131, via: 'tab' }])
+    assert.deepEqual(findChatElementsInTree(duplicateTabs, '启动好了跟我说'), [{ index: 143, via: 'tab' }])
   })
 })

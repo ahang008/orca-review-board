@@ -798,6 +798,11 @@ export function buildCards(
     const waitingForChildren = bucket === 'working' && (activeChildCount > 0 || Boolean(rec?.waitingForChildren))
     const delegatedReviewerName =
       bucket === 'working' && !rec?.pendingHumanTurn ? s.delegatedReviewerName : undefined
+    const chatTitle = (s.chatTitle || '').trim()
+    const displayTitle =
+      chatTitle && !/^home$/i.test(chatTitle)
+        ? chatTitle
+        : s.title || s.workspace || '未命名对话'
     cards.push({
       id: s.id,
       kind: s.kind,
@@ -812,8 +817,9 @@ export function buildCards(
       workspace: s.workspace,
       repo: s.repo,
       paneKey: s.paneKey,
-      title: s.title || s.workspace || '未命名对话',
+      title: displayTitle,
       ...(s.host ? { host: s.host } : {}),
+      ...(chatTitle ? { chatTitle } : {}),
       replyPreview: compactReply(s.lastAssistantMessage),
       updatedAt: s.updatedAt,
       reviewSinceAt: rec?.reviewSinceAt ?? null,
