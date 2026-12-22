@@ -1905,4 +1905,140 @@ describe('review state machine', () => {
     assert.equal(res.timedOut, true)
     assert.ok(elapsed < 900, `tab focus should time out near 300ms, took ${elapsed}ms`)
   })
+
+  test('tryClickNativeChat uses the fast UIA path first and skips slow computer snapshots on success', async () => {
+    const calls: string[][] = []
+    const uiaCalls: { title: string; timeoutMs: number }[] = []
+    const adapter = createOrcaCliAdapter({
+      log: () => {},
+      tabFocusBudgetMs: 6000,
+      runJson: async (args) => {
+        calls.push(args)
+        return { ok: false, error: 'snapshot should not be called' }
+      },
+      runUiaFocus: async (title, timeoutMs) => {
+        uiaCalls.push({ title, timeoutMs })
+        return { ok: true, via: 'tab' }
+      }
+    })
+    const res = await adapter.focusNativeChatTab('测试会话', { initialDelayMs: 0 })
+    assert.equal(res.ok, true)
+    assert.equal(res.via, 'tab')
+    assert.equal(uiaCalls.length, 1)
+    assert.equal(uiaCalls[0].title, '测试会话')
+    assert.ok(uiaCalls[0].timeoutMs > 3000)
+    assert.equal(calls.length, 0, 'no orca computer snapshot/click should run after UIA succeeded')
+  })
+
+  test('tryClickNativeChat reports already-active chat without invoking computer snapshots', async () => {
+    const calls: string[][] = []
+    const adapter = createOrcaCliAdapter({
+      log: () => {},
+      tabFocusBudgetMs: 4000,
+      runJson: async (args) => {
+        calls.push(args)
+        return { ok: false, error: 'unexpected' }
+      },
+      runUiaFocus: async () => ({ ok: true, via: 'tab', alreadyActive: true, elapsedMs: 300 })
+    })
+    const res = await adapter.focusNativeChatTab('主聊天')
+    assert.equal(res.ok, true)
+    assert.equal(res.via, 'tab')
+    assert.equal(calls.length, 0)
+  })
+
+  test('tryClickNativeChat falls back to the computer snapshot when UIA finds no element, but not when it times out', async () => {
+    const calls: string[][] = []
+    const adapter = createOrcaCliAdapter({
+      log: () => {},
+      tabFocusBudgetMs: 5000,
+      runJson: async (args) => {
+        calls.push(args)
+        if (args[0] === 'computer' && args[1] === 'list-apps') {
+          return { ok: true, result: { apps: [{ name: 'Orca', bundleId: 'Orca', isRunning: true }] } }
+        }
+        if (args[0] === 'computer' && args[1] === 'get-app-state') {
+          return {
+            ok: true,
+            result: { snapshot: { treeText: '10 sortable 测试会话, 支线聊天：与此 bot 讨论另一个话题' } }
+          }
+        }
+        if (args[0] === 'computer' && args[1] === 'click') return { ok: true, result: {} }
+        return { ok: true, result: null }
+      },
+      runUiaFocus: async () => ({ ok: false, error: 'chat_element_not_found', elapsedMs: 400 })
+    })
+    const res = await adapter.focusNativeChatTab('测试会话')
+    assert.equal(res.ok, true)
+    assert.equal(res.via, 'tab')
+    assert.equal(calls.filter((a) => a[1] === 'get-app-state').length, 1)
+    assert.equal(calls.filter((a) => a[1] === 'click').length, 1)
+
+    // A UIA timeout leaves no budget for a 4-20s snapshot: fail fast with timedOut.
+    const timedOutCalls: string[][] = []
+    const timedAdapter = createOrcaCliAdapter({
+      log: () => {},
+      tabFocusBudgetMs: 800,
+      runJson: async (args) => {
+        timedOutCalls.push(args)
+        return { ok: true, result: null }
+      },
+      runUiaFocus: async () => ({ ok: false, error: 'uia_timeout:700ms', elapsedMs: 700 })
+    })
+    const timed = await timedAdapter.focusNativeChatTab('慢会话')
+    assert.equal(timed.ok, false)
+    assert.equal(timed.timedOut, true)
+    assert.equal(timedOutCalls.length, 0)
+  })
+
+  test('remote focusSession uses UIA after workspace.open and succeeds without computer snapshots', async () => {
+    const calls: string[][] = []
+    const uiaCalls: string[] = []
+    const adapter = createOrcaCliAdapter({
+      log: () => {},
+      runJson: async (args) => {
+        calls.push(args)
+        if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
+          return { ok: true, result: { focused: false } }
+        }
+        return { ok: true, result: { workspaces: [] } }
+      },
+      host: {
+        listWorkspaces: async () => [
+          {
+            id: 'folder:remote-folder',
+            kind: 'folder',
+            name: 'demo-bot',
+            project: null,
+            path: '/Users/demo/.orca/bots/demo-bot'
+          }
+        ],
+        openWorkspace: async () => {}
+      },
+      runUiaFocus: async (title) => {
+        uiaCalls.push(title)
+        return { ok: true, via: 'sidebar', elapsedMs: 2900 }
+      },
+      focusBudgetMs: 9000,
+      tabFocusBudgetMs: 6000
+    })
+    const remoteSession: LiveSession = session({
+      id: 'env:studio-mac/11111111-1111-4111-8111-111111111111',
+      kind: 'chat',
+      title: 'demo-bot',
+      workspace: 'demo-bot',
+      worktreeId: 'folder:remote-folder',
+      botName: 'demo-bot',
+      host: 'studio-mac',
+      chatTitle: '调研短信/来电转发飞书方案'
+    })
+    const started = Date.now()
+    const res = await adapter.focusSession(remoteSession)
+    const elapsed = Date.now() - started
+    assert.equal(res.ok, true)
+    assert.match(res.message || '', /调研短信\/来电转发飞书方案/)
+    assert.deepEqual(uiaCalls, ['调研短信/来电转发飞书方案'])
+    assert.equal(calls.some((a) => a[0] === 'computer'), false, 'fast UIA path should not call slow orca computer snapshots')
+    assert.ok(elapsed < 3000, `UIA path should complete quickly, took ${elapsed}ms`)
+  })
 })

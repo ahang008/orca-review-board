@@ -5,6 +5,7 @@ import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import type { LiveSession, RawAgentState } from './protocol'
+import { runWindowsUiaFocus, type UiaFocusResult, type UiaFocusRunner } from './uiaFocus'
 
 export interface FocusNativeChatOptions {
   initialDelayMs?: number
@@ -37,6 +38,8 @@ export interface OrcaCliAdapterOptions {
   focusBudgetMs?: number
   /** Maximum time for one native tab click attempt in ms (default TAB_FOCUS_BUDGET_MS). */
   tabFocusBudgetMs?: number
+  /** Injectable fast UIA focus runner for tests; defaults to the Windows PowerShell UIA script. */
+  runUiaFocus?: UiaFocusRunner
 }
 
 export interface HostWorkspaceRow {
@@ -73,9 +76,9 @@ export interface OrcaCliAdapter {
 
 const ORCA_BUNDLE_ID = 'com.stablyai.orca'
 /** Total budget for one "去查看" (focusSession) call; keeps the panel responsive even when AX snapshots are slow. */
-export const FOCUS_SESSION_BUDGET_MS = 9000
+export const FOCUS_SESSION_BUDGET_MS = 15000
 /** Default budget for one native tab click attempt. */
-export const TAB_FOCUS_BUDGET_MS = 6000
+export const TAB_FOCUS_BUDGET_MS = 9000
 /** The last reserved slice of the focus budget for the actual click after a successful snapshot. */
 const TAB_CLICK_RESERVE_MS = 1500
 /** Upper bounds for individual `orca computer` calls inside a tab click attempt. */
@@ -1399,6 +1402,10 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
   const callJson: OrcaJsonRunner = (args, timeoutMs = 15000, cwd) => runJson(args, timeoutMs, cwd ?? tmpdir())
   const focusBudgetMs = Math.max(50, options?.focusBudgetMs ?? FOCUS_SESSION_BUDGET_MS)
   const tabFocusBudgetMs = Math.max(50, options?.tabFocusBudgetMs ?? TAB_FOCUS_BUDGET_MS)
+  // The PowerShell UIA path is Windows-only. When a test injects its own `runJson`, the real UIA
+  // runner is skipped unless `runUiaFocus` is also passed, so unit tests never touch the live window.
+  const runUiaFocus: UiaFocusRunner | null =
+    options?.runUiaFocus ?? (process.platform === 'win32' && !options?.runJson ? runWindowsUiaFocus : null)
   const COMPUTER_APP_CACHE_TTL_MS = 5 * 60 * 1000
   let cachedComputerApp: { value: string; expiresAt: number } | null = null
   const log = (message: string): void => {
@@ -1474,6 +1481,36 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
     const initialDelay = Math.min(Math.max(0, options?.initialDelayMs ?? 0), deadline.remaining())
     if (initialDelay > 0) await sleep(initialDelay)
     if (deadline.expired()) return timeoutResult()
+
+    // Fast path on Windows: talk to UI Automation directly (tree scan ~0.3s, tab invoke ~2-3s).
+    // `orca computer get-app-state` snapshots take 4-20s here, so they are only a fallback.
+    // Note: the fallback only makes sense when UIA quickly reported "no matching element" before the
+    // snapshot; a UIA timeout means the whole tab-attempt budget is spent.
+    if (runUiaFocus) {
+      const uiaBudget = Math.max(150, deadline.remaining() - 100)
+      let uia: UiaFocusResult | null = null
+      try {
+        const raced = await raceWithTimeout(runUiaFocus(clean, uiaBudget), uiaBudget + 400)
+        uia = raced === TIMEOUT ? { ok: false, error: `uia_timeout:${uiaBudget}ms`, elapsedMs: uiaBudget } : raced
+      } catch (err) {
+        uia = { ok: false, error: `uia_failed:${(err as Error).message}` }
+      }
+      if (uia?.ok) return { ok: true, via: uia.via ?? 'tab' }
+      const uiaError = uia?.error || 'uia_failed'
+      const uiaTimedOut = /uia_timeout|timed?\s*out/i.test(uiaError)
+      log(
+        `uia focus failed: ${uiaError} (${uia?.elapsedMs ?? uiaBudget}ms)${
+          uiaTimedOut ? '' : '; trying computer snapshot fallback'
+        }`
+      )
+      if (uiaTimedOut) {
+        return { ok: false, timedOut: true, error: `切换会话标签超时（${budgetMs}ms）` }
+      }
+      if (deadline.expired() || deadline.remaining() < 800) {
+        return { ok: false, error: uiaError }
+      }
+    }
+
     const computerApp = await resolveComputerApp(deadline)
     if (deadline.expired()) return timeoutResult()
 

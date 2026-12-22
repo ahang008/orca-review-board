@@ -165,8 +165,8 @@ async function handleOpen(id: string): Promise<void> {
   setBusy(id, true)
   try {
     // Hard timeout on the panel side too: even if the worker stalls, the card's busy state clears
-    // within 12s so the board stays clickable (the worker itself resolves within ~10s).
-    const res = await plugin.request('card.open', { id }, { timeoutMs: 12000 })
+    // within 18s so the board stays clickable (the worker itself resolves within ~16s).
+    const res = await plugin.request('card.open', { id }, { timeoutMs: 18000 })
     if (res.message) {
       set(notice, { tone: res.ok ? 'neutral' : 'warning', text: res.message })
     } else if (res.ok) {

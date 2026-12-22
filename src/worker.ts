@@ -35,7 +35,7 @@ const STORE_KEY = 'review-store-v1'
 const POLL_INTERVAL_MS = 15_000
 const DEBOUNCE_MS = 400
 /** Hard ceiling for one `card.open` action; the worker resolves (never hangs) even if a CLI call stalls. */
-export const CARD_OPEN_TIMEOUT_MS = 10_000
+export const CARD_OPEN_TIMEOUT_MS = 16_000
 let cardOpenTimeoutOverride: number | null = null
 
 /** Test hook: shorten the card.open deadline so timeout behavior is testable without waiting 10s. */
@@ -394,7 +394,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             cli.focusNativeChatTab(candidate, {
               ...(openedWorkspace ? { initialDelayMs: 180 } : {})
             }),
-          6500,
+          8500,
           () => ({ ok: false, timedOut: true, error: '切换会话标签超时' })
         )
         if (tabFocus.ok) {
