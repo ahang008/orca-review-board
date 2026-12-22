@@ -34,6 +34,33 @@ import {
 const STORE_KEY = 'review-store-v1'
 const POLL_INTERVAL_MS = 15_000
 const DEBOUNCE_MS = 400
+/** Hard ceiling for one `card.open` action; the worker resolves (never hangs) even if a CLI call stalls. */
+export const CARD_OPEN_TIMEOUT_MS = 10_000
+let cardOpenTimeoutOverride: number | null = null
+
+/** Test hook: shorten the card.open deadline so timeout behavior is testable without waiting 10s. */
+export function __setCardOpenTimeoutForTests(ms: number | null): void {
+  cardOpenTimeoutOverride = ms
+}
+
+function cardOpenTimeoutMs(): number {
+  return Math.max(10, cardOpenTimeoutOverride ?? CARD_OPEN_TIMEOUT_MS)
+}
+
+/** Resolves with `fn()` or with `fallback()` if it takes longer than `ms`; errors from `fn()` still reject. */
+async function withDeadline<T>(fn: () => Promise<T>, ms: number, fallback: () => T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    return await Promise.race([
+      fn(),
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback()), Math.max(1, ms))
+      })
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
 
 let injectedAdapter: OrcaCliAdapter | null = null
 let activeStop: (() => void) | null = null
@@ -304,7 +331,23 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   // Keep `card.open` outside `serial()` so slow UI tab focus never blocks complete/reply/refresh actions.
-  orca.panels.handle('card.open', async ({ id }): Promise<ActionResult> => {
+  orca.panels.handle('card.open', async (input): Promise<ActionResult> => {
+    const fallback = (): ActionResult => {
+      const session = liveSessions.find((s) => s.id === input.id)
+      if (!session) return { ok: true, message: '打开会话耗时较长，请稍候重试' }
+      const title = sessionDisplayTitle(session)
+      if (session.host) {
+        return {
+          ok: true,
+          message: `已打开 ${session.host} 的工作区「${session.workspace}」，但切换会话标签超时，请手动点击「${title}」标签`
+        }
+      }
+      return { ok: true, message: `已打开工作区「${session.workspace}」，但切换标签耗时较长，请手动点击「${title}」` }
+    }
+    return withDeadline(() => openCard(input.id), cardOpenTimeoutMs(), fallback)
+  })
+
+  async function openCard(id: string): Promise<ActionResult> {
     if (refreshedAt === 0) await serial(() => refreshInternal(false))
     const session = liveSessions.find((s) => s.id === id)
     if (!session) return { ok: false, message: '该对话已关闭或不存在' }
@@ -342,19 +385,23 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     if (session.kind === 'chat') {
       const candidateTitles = buildChatFocusCandidates(session)
-      for (let i = 0; i < candidateTitles.length; i += 1) {
-        const candidate = candidateTitles[i]
-        // Give Orca's renderer a brief settle delay after switching workspaces so the new tab bar mounts before snapshot.
-        const tabFocus = await cli.focusNativeChatTab(
-          candidate,
-          openedWorkspace && i === 0 ? { initialDelayMs: 180 } : undefined
+      // Only try the single most likely tab (real chat title, or 主聊天 for Home); fail fast within the
+      // card.open deadline instead of looping over every fallback title.
+      const candidate = candidateTitles[0]
+      if (candidate) {
+        const tabFocus = await withDeadline(
+          () =>
+            cli.focusNativeChatTab(candidate, {
+              ...(openedWorkspace ? { initialDelayMs: 180 } : {})
+            }),
+          6500,
+          () => ({ ok: false, timedOut: true, error: '切换会话标签超时' })
         )
         if (tabFocus.ok) {
           return { ok: true }
         }
-        orca.log(`focusNativeChatTab fallback (${candidate}): ${tabFocus.error || 'not found'}`)
+        orca.log(`focusNativeChatTab failed (${candidate}): ${tabFocus.error || 'not found'}`)
       }
-      orca.log(`focusNativeChatTab candidates exhausted: ${candidateTitles.join(' | ') || '(none)'}`)
     }
 
     if (openedWorkspace) {
@@ -364,7 +411,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
     return cli.focusSession(session)
-  })
+  }
 
   orca.panels.handle('card.reply', ({ id, text }): Promise<ActionResult> =>
     serial(async () => {

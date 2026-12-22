@@ -5,6 +5,7 @@ import * as workerModule from './worker'
 
 afterEach(() => {
   workerModule.__setCliAdapterForTests(null)
+  workerModule.__setCardOpenTimeoutForTests(null)
 })
 
 function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
@@ -256,6 +257,106 @@ test('card.open routes remote sessions through the paired CLI focusSession witho
   assert.deepEqual(cli.focusedBots, [])
   assert.deepEqual(cli.focusedTabs, [])
   assert.equal(host.callsOf('workspace.open').length, 0)
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('card.open resolves within its timeout when focusSession hangs, and the worker stays responsive afterwards', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'env:studio-mac/remote-hang',
+        kind: 'chat',
+        agent: 'dsh',
+        rawState: 'done',
+        worktreeId: 'folder:remote-folder',
+        workspace: 'demo-bot',
+        repo: 'Bots',
+        paneKey: 'p-hang',
+        title: 'demo-bot',
+        botName: 'demo-bot',
+        host: 'studio-mac',
+        chatTitle: '调研短信/来电转发飞书方案',
+        lastAssistantMessage: '远端任务已完成。',
+        updatedAt: 7000
+      }
+    ]
+  }
+  const baseCli = makeMockCli(sessionsRef)
+  let hang = true
+  workerModule.__setCliAdapterForTests({
+    ...baseCli,
+    async focusSession() {
+      if (hang) return new Promise(() => {}) // never resolves
+      return { ok: true }
+    }
+  })
+  workerModule.__setCardOpenTimeoutForTests(150)
+
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  await worker.request('board.get', { refresh: true })
+  const started = Date.now()
+  const res = await worker.request('card.open', { id: 'env:studio-mac/remote-hang' })
+  const elapsed = Date.now() - started
+  assert.equal(res.ok, true)
+  assert.match(res.message || '', /超时|耗时较长/)
+  assert.match(res.message || '', /调研短信\/来电转发飞书方案/)
+  assert.ok(elapsed < 1200, `card.open should resolve near its 150ms test deadline, took ${elapsed}ms`)
+
+  // A later board request still works while the old focus promise is stuck.
+  hang = false
+  const snap = await worker.request('board.get', {})
+  assert.equal(snap.cards.length, 1)
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('local card.open only tries the primary chat title once and avoids looping all fallback titles', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 's-local-chat',
+        kind: 'chat',
+        agent: 'dsh',
+        rawState: 'done',
+        worktreeId: 'wt-local',
+        workspace: '前端改版',
+        repo: 'web-client',
+        paneKey: 'p-local',
+        title: '首页导航改版',
+        activityTitle: '接口迁移',
+        lastAssistantMessage: '已改好。',
+        updatedAt: 8000
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  let tabAttempts = 0
+  workerModule.__setCliAdapterForTests({
+    ...cli,
+    async focusNativeChatTab() {
+      tabAttempts += 1
+      return { ok: false, error: '未在当前窗口找到对应对话标签' }
+    }
+  })
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'wt-local', branch: '', displayName: '前端改版', terminals: [] },
+      'workspace.list': {
+        workspaces: [
+          { id: 'wt-local', kind: 'folder', name: '前端改版', project: 'web-client', path: '/tmp/web-client', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.open': { opened: true }
+    }
+  })
+  const worker = await mountWorker(workerModule, { host })
+  await worker.request('board.get', { refresh: true })
+  const res = await worker.request('card.open', { id: 's-local-chat' })
+  assert.equal(res.ok, true)
+  assert.equal(tabAttempts, 1)
+  assert.ok(worker.logs.some((line) => line.includes('focusNativeChatTab failed')))
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })

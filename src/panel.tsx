@@ -164,14 +164,22 @@ async function handleReopen(id: string): Promise<void> {
 async function handleOpen(id: string): Promise<void> {
   setBusy(id, true)
   try {
-    const res = await plugin.request('card.open', { id })
+    // Hard timeout on the panel side too: even if the worker stalls, the card's busy state clears
+    // within 12s so the board stays clickable (the worker itself resolves within ~10s).
+    const res = await plugin.request('card.open', { id }, { timeoutMs: 12000 })
     if (res.message) {
       set(notice, { tone: res.ok ? 'neutral' : 'warning', text: res.message })
     } else if (res.ok) {
       set(notice, null)
     }
   } catch (err) {
-    set(notice, { tone: 'danger', text: `打开工作区失败：${(err as Error).message}` })
+    const message = (err as Error).message || '未知错误'
+    set(notice, {
+      tone: 'warning',
+      text: /timed?\s*out|超时/i.test(message)
+        ? '打开工作区超时，请稍后重试或手动点击对应标签'
+        : `打开工作区失败：${message}`
+    })
   } finally {
     setBusy(id, false)
   }

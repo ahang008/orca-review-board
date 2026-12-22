@@ -8,13 +8,35 @@ import type { LiveSession, RawAgentState } from './protocol'
 
 export interface FocusNativeChatOptions {
   initialDelayMs?: number
+  /** Total time budget for this tab click attempt (milliseconds). Defaults to TAB_FOCUS_BUDGET_MS (or the adapter's `tabFocusBudgetMs`). */
+  timeoutMs?: number
 }
+
+export interface FocusBotChatOptions {
+  timeoutMs?: number
+}
+
+export interface FocusNativeChatResult {
+  ok: boolean
+  via?: 'tab' | 'sidebar'
+  error?: string
+  timedOut?: boolean
+}
+
+export type OrcaJsonResult = { ok: boolean; result?: unknown; error?: string }
+export type OrcaJsonRunner = (args: string[], timeoutMs?: number, cwd?: string) => Promise<OrcaJsonResult>
 
 export interface OrcaCliAdapterOptions {
   /** Optional diagnostics sink (e.g. plugin worker logs); remote failures are logged here instead of surfacing as board errors. */
   log?: (message: string) => void
   /** Optional bridge to the local Orca window's plugin host API (workspace.list / workspace.open). */
   host?: OrcaCliHostBridge
+  /** Injectable CLI runner for tests; defaults to spawning the Orca CLI. */
+  runJson?: OrcaJsonRunner
+  /** Maximum total time for one `focusSession` call in ms (default FOCUS_SESSION_BUDGET_MS). */
+  focusBudgetMs?: number
+  /** Maximum time for one native tab click attempt in ms (default TAB_FOCUS_BUDGET_MS). */
+  tabFocusBudgetMs?: number
 }
 
 export interface HostWorkspaceRow {
@@ -38,17 +60,28 @@ export interface OrcaCliAdapter {
   focusBotChat(
     botName: string,
     sessionId: string,
-    environment?: string
+    environment?: string,
+    options?: FocusBotChatOptions
   ): Promise<{ ok: boolean; focused?: boolean; error?: string }>
   focusNativeChatTab(
     title: string,
     options?: FocusNativeChatOptions
-  ): Promise<{ ok: boolean; via?: 'tab' | 'sidebar'; error?: string }>
+  ): Promise<FocusNativeChatResult>
   sendReply(session: LiveSession, text: string): Promise<{ ok: boolean; message?: string }>
   readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }>
 }
 
 const ORCA_BUNDLE_ID = 'com.stablyai.orca'
+/** Total budget for one "去查看" (focusSession) call; keeps the panel responsive even when AX snapshots are slow. */
+export const FOCUS_SESSION_BUDGET_MS = 9000
+/** Default budget for one native tab click attempt. */
+export const TAB_FOCUS_BUDGET_MS = 6000
+/** The last reserved slice of the focus budget for the actual click after a successful snapshot. */
+const TAB_CLICK_RESERVE_MS = 1500
+/** Upper bounds for individual `orca computer` calls inside a tab click attempt. */
+const COMPUTER_LIST_APPS_TIMEOUT_MS = 2500
+const COMPUTER_SNAPSHOT_TIMEOUT_MS = 5000
+const COMPUTER_CLICK_TIMEOUT_MS = 4000
 
 /** Picks the Orca desktop app selector `orca computer ... --app` expects on this platform. */
 export function pickOrcaComputerApp(
@@ -132,7 +165,7 @@ function runOrcaJson(
   args: string[],
   timeoutMs = 15000,
   cwd?: string
-): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+): Promise<OrcaJsonResult> {
   const exe = resolveOrcaExecutable()
   return new Promise((resolve) => {
     execFile(
@@ -156,13 +189,74 @@ function runOrcaJson(
           }
         }
         if (err) {
-          resolve({ ok: false, error: stderr.trim() || err.message || '无法连接 Orca 运行时' })
+          const e = err as Error & { killed?: boolean; signal?: string | null; code?: string | number | null }
+          const raw = stderr.trim() || e.message || '无法连接 Orca 运行时'
+          const firstLine = raw.split(/\r?\n/).find((line) => line.trim())?.trim() || 'Orca 命令执行失败'
+          const timedOut =
+            e.killed === true ||
+            e.signal === 'SIGTERM' ||
+            e.code === 'ETIMEDOUT' ||
+            /timed?\s*out/i.test(raw)
+          resolve({
+            ok: false,
+            error: timedOut
+              ? `Orca 命令超时（${timeoutMs}ms）：${args.slice(0, 3).join(' ')}`
+              : firstLine.slice(0, 240)
+          })
           return
         }
         resolve({ ok: true, result: null })
       }
     )
   })
+}
+
+/** Detects a CLI call that ran out of time (our timeout message or execFile timeout signals). */
+export function isOrcaTimeoutError(error: string | null | undefined): boolean {
+  return Boolean(error && /(?:命令超时|timed?\s*out|ETIMEDOUT|SIGTERM)/i.test(error))
+}
+
+export const TIMEOUT = Symbol('timeout')
+
+/** Resolves with `TIMEOUT` when `work` takes longer than `ms`; errors from `work` still reject. */
+export function raceWithTimeout<T>(work: Promise<T>, ms: number): Promise<T | typeof TIMEOUT> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      resolve(TIMEOUT)
+    }, Math.max(0, ms))
+    work.then(
+      (value) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (err) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        reject(err)
+      }
+    )
+  })
+}
+
+type FocusDeadline = {
+  expiresAt: number
+  remaining(): number
+  expired(): boolean
+}
+
+function makeFocusDeadline(totalMs: number): FocusDeadline {
+  const expiresAt = Date.now() + Math.max(0, totalMs)
+  return {
+    expiresAt,
+    remaining: () => Math.max(0, expiresAt - Date.now()),
+    expired: () => Date.now() >= expiresAt
+  }
 }
 
 function normalizeState(raw: unknown): RawAgentState {
@@ -1301,7 +1395,12 @@ const MAX_LAUNCH_PROBES_PER_POLL = 4
 
 export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAdapter {
   const launchPromptCache = new Map<string, { promptKey: string; parsed: ParsedDelegatedLaunchPrompt | null }>()
-  let cachedComputerApp: string | null = null
+  const runJson: OrcaJsonRunner = options?.runJson ?? ((args, timeoutMs, cwd) => runOrcaJson(args, timeoutMs, cwd))
+  const callJson: OrcaJsonRunner = (args, timeoutMs = 15000, cwd) => runJson(args, timeoutMs, cwd ?? tmpdir())
+  const focusBudgetMs = Math.max(50, options?.focusBudgetMs ?? FOCUS_SESSION_BUDGET_MS)
+  const tabFocusBudgetMs = Math.max(50, options?.tabFocusBudgetMs ?? TAB_FOCUS_BUDGET_MS)
+  const COMPUTER_APP_CACHE_TTL_MS = 5 * 60 * 1000
+  let cachedComputerApp: { value: string; expiresAt: number } | null = null
   const log = (message: string): void => {
     // Diagnostics only: never let logging failures disturb session listing.
     try {
@@ -1315,41 +1414,82 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
     }
   }
 
-  async function resolveComputerApp(): Promise<string> {
-    if (cachedComputerApp) return cachedComputerApp
-    const res = await runOrcaJson(['computer', 'list-apps', '--json'], 6000, tmpdir())
-    const apps = (
-      res.result as { apps?: { name?: string; bundleId?: string; isRunning?: boolean }[] } | null
-    )?.apps ?? []
-    cachedComputerApp = pickOrcaComputerApp(apps)
-    return cachedComputerApp
+  /**
+   * Runs a CLI call with a hard ceiling even when the injected/underlying runner ignores its timeout:
+   * the "去查看" path must never hang for 30-60s on slow accessibility snapshots.
+   */
+  async function runJsonWithin(args: string[], timeoutMs: number, cwd?: string): Promise<OrcaJsonResult> {
+    const budget = Math.max(1, Math.floor(timeoutMs))
+    const raced = await raceWithTimeout(runJson(args, budget, cwd ?? tmpdir()), budget + 50)
+    if (raced === TIMEOUT) {
+      return { ok: false, error: `Orca 命令超时（${budget}ms）：${args.slice(0, 3).join(' ')}` }
+    }
+    return raced
+  }
+
+  async function resolveComputerApp(deadline?: FocusDeadline): Promise<string> {
+    if (cachedComputerApp && Date.now() < cachedComputerApp.expiresAt) return cachedComputerApp.value
+    const remaining = deadline ? deadline.remaining() : COMPUTER_LIST_APPS_TIMEOUT_MS
+    if (remaining <= 0) return cachedComputerApp?.value ?? pickOrcaComputerApp([], process.platform)
+    const res = await runJsonWithin(
+      ['computer', 'list-apps', '--json'],
+      Math.min(COMPUTER_LIST_APPS_TIMEOUT_MS, remaining)
+    )
+    const apps = res.ok
+      ? ((res.result as { apps?: { name?: string; bundleId?: string; isRunning?: boolean }[] } | null)?.apps ?? [])
+      : []
+    const picked = pickOrcaComputerApp(apps)
+    // Cache failures too (with the same fallback selector) so a slow/broken list-apps is not retried on every click.
+    cachedComputerApp = { value: picked, expiresAt: Date.now() + COMPUTER_APP_CACHE_TTL_MS }
+    if (!res.ok) log(`computer list-apps failed (${res.error || 'unknown error'}); using app selector ${picked}`)
+    return picked
+  }
+
+  /**
+   * Snapshot queries for a tab title: one exact/primary query first, plus at most one short prefix query
+   * for long titles (Orca ellipsizes crowded tabs). A failed/timed-out snapshot ends the attempt, so these
+   * only run when the first snapshot succeeded but matched no clickable element.
+   */
+  function focusQueriesFor(title: string): string[] {
+    if (title.length <= 14) return [title]
+    const primary = title.slice(0, 24)
+    const prefix = title.slice(0, 12)
+    return primary === prefix ? [primary] : [primary, prefix]
   }
 
   async function tryClickNativeChat(
     title: string,
     options?: FocusNativeChatOptions
-  ): Promise<{ ok: boolean; via?: 'tab' | 'sidebar'; error?: string }> {
+  ): Promise<FocusNativeChatResult> {
     const clean = title.trim()
     if (!clean) return { ok: false, error: '对话标题为空' }
+    const budgetMs = Math.max(50, options?.timeoutMs ?? tabFocusBudgetMs)
+    const deadline = makeFocusDeadline(budgetMs)
+    const timeoutResult = (): FocusNativeChatResult => ({
+      ok: false,
+      timedOut: true,
+      error: `切换会话标签超时（${budgetMs}ms）`
+    })
 
-    const rawQueries =
-      clean.length > 14
-        ? [clean.slice(0, 24), clean.slice(0, 12), clean.slice(0, 8)]
-        : clean.length > 10
-          ? [clean, clean.slice(0, 8)]
-          : [clean, clean]
-    const queries = rawQueries.filter((q, idx) => q.length > 0 && (idx === 0 || q !== rawQueries[idx - 1]))
-    if (queries.length < 2) queries.push(clean)
-
-    const initialDelay = Math.max(0, options?.initialDelayMs ?? 0)
+    const initialDelay = Math.min(Math.max(0, options?.initialDelayMs ?? 0), deadline.remaining())
     if (initialDelay > 0) await sleep(initialDelay)
-    const computerApp = await resolveComputerApp()
+    if (deadline.expired()) return timeoutResult()
+    const computerApp = await resolveComputerApp(deadline)
+    if (deadline.expired()) return timeoutResult()
 
+    const queries = focusQueriesFor(clean)
     let lastClickError: string | undefined
     for (let attempt = 0; attempt < queries.length; attempt += 1) {
-      if (attempt > 0) await sleep(attempt === 1 ? 240 : 320)
+      if (attempt > 0) {
+        const wait = attempt === 1 ? 240 : 320
+        if (deadline.remaining() <= wait) return timeoutResult()
+        await sleep(wait)
+      }
+      if (deadline.expired()) return timeoutResult()
       const query = queries[attempt]
-      const snap = await runOrcaJson(
+      // Keep enough time after the snapshot to actually click once the tab is found.
+      const snapshotBudget = Math.min(COMPUTER_SNAPSHOT_TIMEOUT_MS, Math.max(1, deadline.remaining() - TAB_CLICK_RESERVE_MS))
+      const snap = await runJsonWithin(
         [
           'computer',
           'get-app-state',
@@ -1359,11 +1499,16 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
           '--no-screenshot',
           '--json'
         ],
-        8000,
-        tmpdir()
+        snapshotBudget
       )
       if (!snap.ok) {
-        return { ok: false, error: snap.error || '无法读取 Orca 窗口元素' }
+        // Fail fast: one failed/timed-out snapshot ends the attempt instead of retrying other queries.
+        const timedOut = deadline.expired() || isOrcaTimeoutError(snap.error)
+        return {
+          ok: false,
+          ...(timedOut ? { timedOut: true } : {}),
+          error: timedOut ? `读取 Orca 窗口元素超时（${budgetMs}ms）` : snap.error || '无法读取 Orca 窗口元素'
+        }
       }
       const treeText = (snap.result as { snapshot?: { treeText?: string } } | null)?.snapshot?.treeText || ''
       const hits = findChatElementsInTree(treeText, clean)
@@ -1371,6 +1516,7 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
 
       let retryOnNextAttempt = false
       for (const hit of hits) {
+        if (deadline.expired()) return timeoutResult()
         const clickArgs = [
           'computer',
           'click',
@@ -1381,10 +1527,16 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
           '--no-screenshot',
           '--json'
         ]
-        let clicked = await runOrcaJson(clickArgs, 8000, tmpdir())
-        if (!clicked.ok && shouldRetryClickWithRestoreWindow(clicked.error)) {
+        let clicked = await runJsonWithin(
+          clickArgs,
+          Math.min(COMPUTER_CLICK_TIMEOUT_MS, Math.max(1, deadline.remaining()))
+        )
+        if (!clicked.ok && shouldRetryClickWithRestoreWindow(clicked.error) && deadline.remaining() > 500) {
           // Explicit user click on 「去查看」 inside Orca: retry once with `--restore-window` when long title ends in `…`.
-          clicked = await runOrcaJson([...clickArgs, '--restore-window'], 8000, tmpdir())
+          clicked = await runJsonWithin(
+            [...clickArgs, '--restore-window'],
+            Math.min(COMPUTER_CLICK_TIMEOUT_MS, deadline.remaining())
+          )
         }
         if (clicked.ok) {
           return { ok: true, via: hit.via }
@@ -1395,11 +1547,14 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
           retryOnNextAttempt = true
           continue
         }
-        return { ok: false, error: lastClickError }
+        const timedOut = deadline.expired() || isOrcaTimeoutError(clicked.error)
+        return { ok: false, ...(timedOut ? { timedOut: true } : {}), error: lastClickError }
       }
-      if (!retryOnNextAttempt) break
+      if (!retryOnNextAttempt || deadline.expired()) break
     }
-    return { ok: false, error: lastClickError || '未在当前窗口找到对应对话标签' }
+    if (lastClickError) return { ok: false, error: lastClickError }
+    if (deadline.expired()) return timeoutResult()
+    return { ok: false, error: '未在当前窗口找到对应对话标签' }
   }
 
   async function probeLaunchDelegation(
@@ -1407,7 +1562,7 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
     psPrompt: string
   ): Promise<{ ok: boolean; parsed: ParsedDelegatedLaunchPrompt | null }> {
     const { environment } = parseScopedSessionId(sessionId)
-    const res = await runOrcaJson(
+    const res = await callJson(
       withEnvironment(['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'], environment),
       5000,
       tmpdir()
@@ -1441,19 +1596,19 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
     runsRes: { ok: boolean; result?: unknown; error?: string }
   }> {
     const [listRes, psRes, inboxResInitial, workersRes, runsRes] = await Promise.all([
-      runOrcaJson(withEnvironment(['agent', 'list', '--json'], envName)),
-      runOrcaJson(withEnvironment(['worktree', 'ps', '--limit', '200', '--json'], envName)),
-      runOrcaJson(withEnvironment(['orchestration', 'inbox', '--limit', '100', '--full', '--json'], envName)),
-      runOrcaJson(withEnvironment(['orchestration', 'worker-list', '--limit', '100', '--full', '--json'], envName)),
-      runOrcaJson(withEnvironment(['orchestration', 'run-list', '--full', '--json'], envName))
+      callJson(withEnvironment(['agent', 'list', '--json'], envName)),
+      callJson(withEnvironment(['worktree', 'ps', '--limit', '200', '--json'], envName)),
+      callJson(withEnvironment(['orchestration', 'inbox', '--limit', '100', '--full', '--json'], envName)),
+      callJson(withEnvironment(['orchestration', 'worker-list', '--limit', '100', '--full', '--json'], envName)),
+      callJson(withEnvironment(['orchestration', 'run-list', '--full', '--json'], envName))
     ])
     // If `--limit 100 --full` fails transiently (e.g. oversized bodies), fall back gracefully to smaller pages.
     let inboxRes = inboxResInitial
     if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
-      inboxRes = await runOrcaJson(withEnvironment(['orchestration', 'inbox', '--limit', '50', '--full', '--json'], envName))
+      inboxRes = await callJson(withEnvironment(['orchestration', 'inbox', '--limit', '50', '--full', '--json'], envName))
     }
     if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
-      inboxRes = await runOrcaJson(withEnvironment(['orchestration', 'inbox', '--limit', '20', '--full', '--json'], envName))
+      inboxRes = await callJson(withEnvironment(['orchestration', 'inbox', '--limit', '20', '--full', '--json'], envName))
     }
     return { listRes, psRes, inboxRes, workersRes, runsRes }
   }
@@ -1535,7 +1690,7 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
     if (botNames.length === 0) return sessions
     const results = await Promise.all(
       botNames.map(async (botName) => {
-        const res = await runOrcaJson(
+        const res = await callJson(
           withEnvironment(['bot', 'chats', '--bot', botName, '--all', '--json'], envName),
           10000,
           tmpdir()
@@ -1560,8 +1715,8 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
     async listSessions(): Promise<LiveSession[]> {
       const [localData, envRes, botListRes] = await Promise.all([
         fetchEnvironmentData(),
-        runOrcaJson(['environment', 'list', '--json']),
-        runOrcaJson(['bot', 'list', '--json'])
+        callJson(['environment', 'list', '--json']),
+        callJson(['bot', 'list', '--json'])
       ])
       if (!localData.listRes.ok) throw new Error(localData.listRes.error || '读取对话列表失败')
       if (!localData.psRes.ok) throw new Error(localData.psRes.error || '读取后台子任务状态失败')
@@ -1591,7 +1746,7 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
           try {
             const [data, remoteBotListRes] = await Promise.all([
               fetchEnvironmentData(envName),
-              runOrcaJson(withEnvironment(['bot', 'list', '--json'], envName))
+              callJson(withEnvironment(['bot', 'list', '--json'], envName))
             ])
             if (!data.listRes.ok) {
               throw new Error(data.listRes.error || '读取远程对话列表失败')
@@ -1737,16 +1892,17 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
     async focusBotChat(
       botName: string,
       sessionId: string,
-      environment?: string
+      environment?: string,
+      options?: FocusBotChatOptions
     ): Promise<{ ok: boolean; focused?: boolean; error?: string }> {
       const bot = botName.trim()
       const bareId = bareSessionId(sessionId).replace(/^chat:/, '').replace(/^orca_session_id:/, '').trim()
       if (!bot || !bareId) return { ok: false, error: '缺少 bot 名称或会话编号' }
       const env = environment ?? parseScopedSessionId(sessionId).environment
-      const res = await runOrcaJson(
+      const timeoutMs = Math.max(100, Math.min(options?.timeoutMs ?? 10000, 10000))
+      const res = await runJsonWithin(
         withEnvironment(['bot', 'chats', 'open', `--chat=${bareId}`, `--bot=${bot}`, '--focus', '--json'], env),
-        10000,
-        tmpdir()
+        timeoutMs
       )
       if (!res.ok) {
         return { ok: false, error: res.error || '打开 bot 对话失败' }
@@ -1761,37 +1917,73 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
     async focusNativeChatTab(
       title: string,
       options?: FocusNativeChatOptions
-    ): Promise<{ ok: boolean; via?: 'tab' | 'sidebar'; error?: string }> {
+    ): Promise<FocusNativeChatResult> {
       return tryClickNativeChat(title, options)
     },
 
     async focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }> {
+      const deadline = makeFocusDeadline(focusBudgetMs)
       const env = session.host ?? parseScopedSessionId(session.id).environment
       if (env) {
         // Remote sessions: open the paired bot chat via `--environment`, then try to show that workspace
         // in this local Orca window through the plugin host API (workspace.list / workspace.open), and
         // finally focus the matching tab with `computer click` (which also runs against this local window).
         // The remote Orca may be headless (`orca serve`), so a `focused:false` reply is expected there.
+        const remoteStart = Date.now()
+        const since = (): number => Date.now() - remoteStart
         let remoteChatOpened = false
-        if (session.botName) {
-          const res = await this.focusBotChat(session.botName, session.id, env)
-          remoteChatOpened = res.ok
-          if (res.ok && res.focused !== false) {
-            return { ok: true, message: `已在 ${env} 的 Orca 中打开该 Bot 对话` }
-          }
-          log(
-            `remote focusBotChat (${env}/${session.botName}/${session.id}): ${
-              res.ok ? 'opened but not focused (remote is headless or unfocused)' : res.error || 'failed'
-            }`
-          )
+        const bridge = options?.host
+        // Bot home folders can be opened directly by `folder:<id>`; skip the slow `workspace.list` call
+        // unless a non-folder session actually needs its workspace resolved.
+        const needsWorkspaceList = !/^(?:folder:|id:|identity:|path:)/.test((session.worktreeId || '').trim())
+        const botBudget = Math.min(2500, deadline.remaining())
+        const botPromise: Promise<{ ok: boolean; focused?: boolean; error?: string } | null> =
+          session.botName && botBudget > 300
+            ? this.focusBotChat(session.botName, session.id, env, { timeoutMs: botBudget }).then((res) => {
+                remoteChatOpened = res.ok
+                if (res.ok && res.focused !== false) {
+                  return res
+                }
+                log(
+                  `remote focusBotChat (${env}/${session.botName}/${session.id}): ${
+                    res.ok ? 'opened but not focused (remote is headless or unfocused)' : res.error || 'failed'
+                  } (${since()}ms)`
+                )
+                return res
+              })
+            : session.botName
+              ? (log(`remote focusBotChat skipped (${env}/${session.botName}): focus budget exhausted`), Promise.resolve(null))
+              : Promise.resolve(null)
+        const workspacesPromise: Promise<HostWorkspaceRow[] | null> =
+          bridge && needsWorkspaceList
+            ? raceWithTimeout(
+                bridge.listWorkspaces(),
+                Math.min(2500, Math.max(1, deadline.remaining()))
+              ).then(
+                (listed) => (listed === TIMEOUT ? null : listed),
+                (err) => {
+                  log(`remote workspace.list failed (${env}/${session.workspace}): ${(err as Error).message}`)
+                  return null
+                }
+              )
+            : Promise.resolve(null)
+        const [botRes, workspaces] = await Promise.all([botPromise, workspacesPromise])
+        if (botRes?.ok && botRes.focused !== false) {
+          return { ok: true, message: `已在 ${env} 的 Orca 中打开该 Bot 对话` }
         }
-        if (session.kind === 'terminal' && session.paneKey) {
-          const list = await runOrcaJson(withEnvironment(['terminal', 'list', '--json'], env))
+        if (session.kind === 'terminal' && session.paneKey && deadline.remaining() > 500) {
+          const list = await runJsonWithin(
+            withEnvironment(['terminal', 'list', '--json'], env),
+            Math.min(2500, deadline.remaining())
+          )
           if (list.ok) {
             const terms = ((list.result as { terminals?: RawTerminalRow[] } | null)?.terminals ?? []) as RawTerminalRow[]
             const hit = terms.find((t) => t.tabId && t.leafId && `${t.tabId}:${t.leafId}` === session.paneKey && t.handle)
-            if (hit?.handle) {
-              const sw = await runOrcaJson(withEnvironment(['terminal', 'switch', '--terminal', hit.handle, '--json'], env))
+            if (hit?.handle && deadline.remaining() > 300) {
+              const sw = await runJsonWithin(
+                withEnvironment(['terminal', 'switch', '--terminal', hit.handle, '--json'], env),
+                Math.min(2500, deadline.remaining())
+              )
               if (sw.ok && !remoteChatOpened) {
                 return { ok: true, message: `已在 ${env} 的 Orca 中打开该终端` }
               }
@@ -1801,19 +1993,22 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
         // Show the workspace in the local Orca window when this window knows the workspace (or for bot home folders,
         // which `workspace.open` resolves by `folder:<id>` even on paired hosts).
         let openedLocally = false
-        const bridge = options?.host
         if (bridge) {
           try {
-            const workspaces = await bridge.listWorkspaces()
-            const workspaceId = pickWorkspaceIdForSession(session, workspaces)
+            const workspaceId = pickWorkspaceIdForSession(session, workspaces ?? [])
             if (workspaceId) {
-              await bridge.openWorkspace(workspaceId)
-              openedLocally = true
-              log(`remote workspace.open ok (${env}/${session.workspace} -> ${workspaceId})`)
+              const openBudget = Math.min(3000, Math.max(500, deadline.remaining() - 1200))
+              const opened = await raceWithTimeout(bridge.openWorkspace(workspaceId), openBudget)
+              if (opened === TIMEOUT) {
+                log(`remote workspace.open timed out (${env}/${session.workspace} -> ${workspaceId}) (${since()}ms)`)
+              } else {
+                openedLocally = true
+                log(`remote workspace.open ok (${env}/${session.workspace} -> ${workspaceId}) (${since()}ms)`)
+              }
             } else {
               log(
                 `remote workspace.open skipped (${env}/${session.workspace}): no matching workspace on this window (${
-                  workspaces.length
+                  workspaces?.length ?? 0
                 } listed)`
               )
             }
@@ -1822,48 +2017,65 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
           }
         }
         if (openedLocally) {
-          // After opening the workspace, click the matching chat tab in the local window. Prefer the real chat
-          // title from `orca bot chats` so several chats of the same bot do not all match the generic bot name.
+          // After opening the workspace, click the single most likely chat tab in the local window (the real
+          // chat title from `orca bot chats`, or `主聊天` for Home). Fail fast within the remaining time budget
+          // instead of retrying every candidate title, so the panel never blocks for a minute.
           const candidateTitles = buildChatFocusCandidates(session)
-          for (let i = 0; i < candidateTitles.length; i += 1) {
-            const jumped = await tryClickNativeChat(
-              candidateTitles[i],
-              i === 0 ? { initialDelayMs: 350 } : undefined
-            )
+          const primary = candidateTitles[0]
+          const remaining = deadline.remaining()
+          if (primary && remaining > 400) {
+            const jumped = await tryClickNativeChat(primary, {
+              initialDelayMs: 350,
+              timeoutMs: Math.min(tabFocusBudgetMs, remaining)
+            })
+            const attempted = [`${primary}${jumped.ok ? ` (via ${jumped.via || 'tab'})` : ''}`]
             if (jumped.ok) {
               log(
-                `remote focusNativeChatTab ok (${env}/${candidateTitles[i]} via ${jumped.via || 'tab'})`
+                `remote focusNativeChatTab ok (${env}/${primary} via ${jumped.via || 'tab'}) (${since()}ms)`
               )
-              return {
-                ok: true,
-                message: `已在本机 Orca 切到 ${env} 的会话「${candidateTitles[i]}」`
-              }
+              return { ok: true, message: `已在本机 Orca 切到 ${env} 的会话「${primary}」` }
             }
             log(
-              `remote focusNativeChatTab failed (${env}/${candidateTitles[i]}): ${
+              `remote focusNativeChatTab failed (${env}/${primary}): ${
                 jumped.error || 'not found'
-              }`
+              } (${since()}ms)`
+            )
+            log(`remote focusNativeChatTab candidates tried (${env}): ${attempted.join(' | ')}`)
+            if (jumped.timedOut || deadline.expired()) {
+              return {
+                ok: true,
+                message: `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」，但切换会话标签超时，请手动点击「${sessionDisplayTitle(
+                  session
+                )}」标签`
+              }
+            }
+          } else {
+            log(
+              `remote focusNativeChatTab skipped (${env}/${primary || '(none)'}): focus budget exhausted`
             )
           }
-          log(
-            `remote focusNativeChatTab candidates exhausted (${env}): ${candidateTitles.join(' | ') || '(none)'}`
-          )
           return {
             ok: true,
             message: remoteChatOpened
-              ? `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」，但未定位到会话「${sessionDisplayTitle(
+              ? `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」，请点击「${sessionDisplayTitle(
                   session
-                )}」的标签，请手动点击对应对话标签查看`
-              : `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」，请在其中查看「${sessionDisplayTitle(
+                )}」标签查看`
+              : `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」，请在其中点击「${sessionDisplayTitle(
                   session
-                )}」`
+                )}」标签查看`
           }
         }
         if (session.worktreeId) {
           const wtSelector = /^(?:folder:|id:|identity:|name:|path:)/.test(session.worktreeId)
             ? session.worktreeId
             : `id:${session.worktreeId}`
-          const act = await runOrcaJson(withEnvironment(['worktree', 'activate', '--worktree', wtSelector, '--json'], env))
+          const act =
+            deadline.remaining() > 500
+              ? await runJsonWithin(
+                  withEnvironment(['worktree', 'activate', '--worktree', wtSelector, '--json'], env),
+                  Math.min(3000, deadline.remaining())
+                )
+              : { ok: false, error: 'focus budget exhausted' }
           if (act.ok && !remoteChatOpened) {
             return {
               ok: true,
@@ -1881,23 +2093,36 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
       }
 
       if (session.botName) {
-        const res = await this.focusBotChat(session.botName, session.id)
+        const res = await this.focusBotChat(session.botName, session.id, undefined, {
+          timeoutMs: Math.min(4000, deadline.remaining())
+        })
         if (res.ok && res.focused !== false) return { ok: true }
       }
-      if (session.kind === 'terminal' && session.paneKey) {
-        const list = await runOrcaJson(['terminal', 'list', '--json'])
+      if (session.kind === 'terminal' && session.paneKey && deadline.remaining() > 500) {
+        const list = await runJsonWithin(['terminal', 'list', '--json'], Math.min(2500, deadline.remaining()))
         if (list.ok) {
           const terms = ((list.result as { terminals?: RawTerminalRow[] } | null)?.terminals ?? []) as RawTerminalRow[]
           const hit = terms.find((t) => t.tabId && t.leafId && `${t.tabId}:${t.leafId}` === session.paneKey && t.handle)
-          if (hit?.handle) {
-            const sw = await runOrcaJson(['terminal', 'switch', '--terminal', hit.handle, '--json'])
+          if (hit?.handle && deadline.remaining() > 300) {
+            const sw = await runJsonWithin(
+              ['terminal', 'switch', '--terminal', hit.handle, '--json'],
+              Math.min(2500, deadline.remaining())
+            )
             if (sw.ok) return { ok: true }
           }
         }
       }
-      if (session.kind === 'chat') {
-        const jumped = await tryClickNativeChat(session.title)
+      if (session.kind === 'chat' && deadline.remaining() > 800) {
+        const jumped = await tryClickNativeChat(session.title, {
+          timeoutMs: Math.min(tabFocusBudgetMs, deadline.remaining())
+        })
         if (jumped.ok) return { ok: true }
+        if (jumped.timedOut || deadline.expired()) {
+          return {
+            ok: true,
+            message: `已打开工作区「${session.workspace}」，但切换会话标签超时，请手动点击「${session.title}」标签`
+          }
+        }
       }
       if (!session.worktreeId) {
         return { ok: false, message: `请在左侧栏点击工作区「${session.workspace}」中的「${session.title}」` }
@@ -1905,15 +2130,21 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
       const wtSelector = /^(?:folder:|id:|identity:|name:|path:)/.test(session.worktreeId)
         ? session.worktreeId
         : `id:${session.worktreeId}`
-      const act = await runOrcaJson(['worktree', 'activate', '--worktree', wtSelector, '--json'])
+      const act =
+        deadline.remaining() > 500
+          ? await runJsonWithin(['worktree', 'activate', '--worktree', wtSelector, '--json'], Math.min(2500, deadline.remaining()))
+          : { ok: false, error: 'focus budget exhausted' }
       if (!act.ok) {
         return {
           ok: false,
           message: `未能自动切到该标签，请在左侧栏打开「${session.workspace}」中的「${session.title}」`
         }
       }
-      if (session.kind === 'chat') {
-        const jumped = await tryClickNativeChat(session.title, { initialDelayMs: 180 })
+      if (session.kind === 'chat' && deadline.remaining() > 500) {
+        const jumped = await tryClickNativeChat(session.title, {
+          initialDelayMs: 180,
+          timeoutMs: Math.min(tabFocusBudgetMs, deadline.remaining())
+        })
         if (jumped.ok) return { ok: true }
       }
       return { ok: true, message: `已打开工作区「${session.workspace}」，点击「${session.title}」即可` }
@@ -1926,7 +2157,7 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
         return { ok: false, message: '终端类智能体请点击「去查看」后在终端中回复' }
       }
       const env = session.host ?? parseScopedSessionId(session.id).environment
-      const res = await runOrcaJson(
+      const res = await callJson(
         withEnvironment(
           ['agent', 'send', '--json', '--id', formatSessionRef(session.id), `--text=${body}`],
           env
@@ -1941,7 +2172,7 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
 
     async readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }> {
       const env = parseScopedSessionId(sessionId).environment
-      const res = await runOrcaJson(
+      const res = await callJson(
         withEnvironment(['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'], env)
       )
       if (!res.ok) {

@@ -5,6 +5,7 @@ import {
   applyWorktreeHierarchy,
   buildBotChatTitleMap,
   buildChatFocusCandidates,
+  createOrcaCliAdapter,
   extractSessionIdFromPaneKey,
   findChatElementInTree,
   findChatElementsInTree,
@@ -15,10 +16,12 @@ import {
   parseScopedSessionId,
   pickOrcaComputerApp,
   pickWorkspaceIdForSession,
+  raceWithTimeout,
   scopedSessionId,
   sessionDisplayTitle,
   shouldFallbackToNextClickCandidate,
   shouldRetryClickWithRestoreWindow,
+  TIMEOUT,
   withEnvironment
 } from './orcaCli'
 import {
@@ -1770,5 +1773,136 @@ describe('review state machine', () => {
     assert.deepEqual(findChatElementInTree(duplicateTabs, '调研短信/来电转发飞书方案'), { index: 137, via: 'tab' })
     assert.deepEqual(findChatElementsInTree(duplicateTabs, 'demo-bot'), [{ index: 131, via: 'tab' }])
     assert.deepEqual(findChatElementsInTree(duplicateTabs, '启动好了跟我说'), [{ index: 143, via: 'tab' }])
+  })
+
+  test('raceWithTimeout resolves TIMEOUT or the value and rethrows errors', async () => {
+    assert.equal(
+      await raceWithTimeout(new Promise<number>((resolve) => setTimeout(() => resolve(7), 5)), 100),
+      7
+    )
+    assert.equal(
+      await raceWithTimeout(new Promise<number>((resolve) => setTimeout(() => resolve(7), 80)), 10),
+      TIMEOUT
+    )
+    let rejected = false
+    try {
+      await raceWithTimeout(Promise.reject(new Error('boom')), 100)
+    } catch (err) {
+      rejected = (err as Error).message === 'boom'
+    }
+    assert.equal(rejected, true)
+  })
+
+  test('remote focusSession has a total time budget, tries only the primary chat title, and fails fast when snapshots time out', async () => {
+    const calls: string[][] = []
+    const slowComputer = async (args: string[]): Promise<{ ok: boolean; result?: unknown; error?: string }> => {
+      calls.push(args)
+      if (args[0] === 'computer' && args[1] === 'list-apps') {
+        return { ok: true, result: { apps: [{ name: 'Orca', bundleId: 'Orca', isRunning: true }] } }
+      }
+      if (args[0] === 'computer' && args[1] === 'get-app-state') {
+        // Simulate a hung accessibility snapshot that ignores its CLI timeout.
+        return new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: 'Computer use timed out' }), 4000))
+      }
+      if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
+        return { ok: true, result: { focused: false } }
+      }
+      return { ok: true, result: { workspaces: [] } }
+    }
+    const opened: string[] = []
+    const adapter = createOrcaCliAdapter({
+      log: () => {},
+      runJson: slowComputer,
+      host: {
+        listWorkspaces: async () => [
+          {
+            id: 'folder:remote-folder',
+            kind: 'folder',
+            name: 'demo-bot',
+            project: null,
+            path: '/Users/demo/.orca/bots/demo-bot'
+          }
+        ],
+        openWorkspace: async (workspaceId) => {
+          opened.push(workspaceId)
+        }
+      },
+      focusBudgetMs: 900,
+      tabFocusBudgetMs: 500
+    })
+    const remoteSession: LiveSession = session({
+      id: 'env:studio-mac/11111111-1111-4111-8111-111111111111',
+      kind: 'chat',
+      title: 'demo-bot',
+      workspace: 'demo-bot',
+      worktreeId: 'folder:remote-folder',
+      botName: 'demo-bot',
+      host: 'studio-mac',
+      chatTitle: '调研短信/来电转发飞书方案'
+    })
+    const started = Date.now()
+    const res = await adapter.focusSession(remoteSession)
+    const elapsed = Date.now() - started
+    assert.equal(res.ok, true)
+    assert.match(res.message || '', /超时/)
+    assert.equal(opened.length, 1)
+    assert.ok(elapsed < 1500, `focusSession should honor its ~900ms budget, took ${elapsed}ms`)
+    // Only the primary real chat title is tried; `demo-bot` / activity / workspace fallbacks are not looped.
+    const snapshots = calls.filter((a) => a[0] === 'computer' && a[1] === 'get-app-state')
+    assert.equal(snapshots.length, 1)
+    assert.ok(snapshots[0].some((arg) => arg.includes('调研短信/来电转发飞书方案')))
+    assert.equal(calls.some((a) => a[0] === 'computer' && a[1] === 'click'), false)
+  })
+
+  test('tryClickNativeChat fails fast on a failed snapshot and caches computer list-apps failures', async () => {
+    const calls: string[][] = []
+    let listAppsCalls = 0
+    const adapter = createOrcaCliAdapter({
+      log: () => {},
+      tabFocusBudgetMs: 2000,
+      runJson: async (args) => {
+        calls.push(args)
+        if (args[0] === 'computer' && args[1] === 'list-apps') {
+          listAppsCalls += 1
+          return { ok: false, error: 'list-apps failed' }
+        }
+        if (args[0] === 'computer' && args[1] === 'get-app-state') {
+          return {
+            ok: false,
+            error: 'Command failed: orca computer get-app-state --app Orca --query=demo'
+          }
+        }
+        return { ok: true, result: null }
+      }
+    })
+    const first = await adapter.focusNativeChatTab('一个很长很长的对话标签标题')
+    assert.equal(first.ok, false)
+    // Failed snapshot ends the attempt: no per-prefix query retries.
+    assert.equal(calls.filter((a) => a[1] === 'get-app-state' && a[0] === 'computer').length, 1)
+    assert.equal(calls.some((a) => a[1] === 'click'), false)
+    assert.equal(listAppsCalls, 1)
+    // Second call reuses the cached list-apps failure instead of waiting another 2.5s.
+    await adapter.focusNativeChatTab('另一个对话标题')
+    assert.equal(listAppsCalls, 1)
+    assert.equal(calls.filter((a) => a[1] === 'get-app-state' && a[0] === 'computer').length, 2)
+  })
+
+  test('tryClickNativeChat stops at its deadline even if the CLI runner hangs and reports timedOut', async () => {
+    const adapter = createOrcaCliAdapter({
+      log: () => {},
+      tabFocusBudgetMs: 300,
+      runJson: async (args) => {
+        if (args[0] === 'computer' && args[1] === 'list-apps') {
+          return { ok: true, result: { apps: [{ name: 'Orca', bundleId: 'Orca', isRunning: true }] } }
+        }
+        return new Promise((resolve) => setTimeout(() => resolve({ ok: true, result: {} }), 2000))
+      }
+    })
+    const started = Date.now()
+    const res = await adapter.focusNativeChatTab('挂起的标签')
+    const elapsed = Date.now() - started
+    assert.equal(res.ok, false)
+    assert.equal(res.timedOut, true)
+    assert.ok(elapsed < 900, `tab focus should time out near 300ms, took ${elapsed}ms`)
   })
 })
