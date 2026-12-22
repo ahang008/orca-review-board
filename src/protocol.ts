@@ -97,6 +97,15 @@ export interface BoardSettingsView {
   hiddenWorkspaces: string[]
 }
 
+export type FocusNoticeTone = 'success' | 'warning' | 'danger' | 'neutral'
+
+/** Result of a background remote-focus run, pushed once via `board.changed`. */
+export interface FocusNotice {
+  at: number
+  tone: FocusNoticeTone
+  text: string
+}
+
 export interface BoardSnapshot {
   cards: ReviewCard[]
   workspaces: WorkspaceOption[]
@@ -109,6 +118,8 @@ export interface BoardSnapshot {
   }
   refreshedAt: number
   error: string | null
+  /** Present only on the one `board.changed` push reporting a background focus outcome. */
+  focusNotice?: FocusNotice
 }
 
 export interface ActionResult {

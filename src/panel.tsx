@@ -112,6 +112,9 @@ function applySnapshot(snap: BoardSnapshot): void {
   set(board, snap)
   syncScopeSetting(snap)
   reconcileTransientUi(snap)
+  if (snap.focusNotice) {
+    set(notice, { tone: snap.focusNotice.tone, text: snap.focusNotice.text })
+  }
   set(loading, false)
 }
 
@@ -164,8 +167,8 @@ async function handleReopen(id: string): Promise<void> {
 async function handleOpen(id: string): Promise<void> {
   setBusy(id, true)
   try {
-    // Hard timeout on the panel side too: even if the worker stalls, the card's busy state clears
-    // within 18s so the board stays clickable (the worker itself resolves within ~16s).
+    // Remote sessions return immediately ("正在切换…") and finish in the worker background; local
+    // sessions resolve within the worker's 16s card.open deadline, so the panel waits up to 18s.
     const res = await plugin.request('card.open', { id }, { timeoutMs: 18000 })
     if (res.message) {
       set(notice, { tone: res.ok ? 'neutral' : 'warning', text: res.message })

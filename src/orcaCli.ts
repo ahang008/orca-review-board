@@ -75,16 +75,16 @@ export interface OrcaCliAdapter {
 }
 
 const ORCA_BUNDLE_ID = 'com.stablyai.orca'
-/** Total budget for one "去查看" (focusSession) call; keeps the panel responsive even when AX snapshots are slow. */
-export const FOCUS_SESSION_BUDGET_MS = 15000
-/** Default budget for one native tab click attempt. */
-export const TAB_FOCUS_BUDGET_MS = 9000
-/** The last reserved slice of the focus budget for the actual click after a successful snapshot. */
-const TAB_CLICK_RESERVE_MS = 1500
+/** Total budget for one "去查看" (focusSession) call; remote focus runs in the background so this can be generous. */
+export const FOCUS_SESSION_BUDGET_MS = 60000
+/** Default budget for one native tab focus attempt. */
+export const TAB_FOCUS_BUDGET_MS = 50000
+/** Minimum time kept aside from the snapshot for the actual click; scaled up on large budgets. */
+const TAB_CLICK_MIN_RESERVE_MS = 1000
 /** Upper bounds for individual `orca computer` calls inside a tab click attempt. */
 const COMPUTER_LIST_APPS_TIMEOUT_MS = 2500
-const COMPUTER_SNAPSHOT_TIMEOUT_MS = 5000
-const COMPUTER_CLICK_TIMEOUT_MS = 4000
+const COMPUTER_SNAPSHOT_TIMEOUT_MS = 15000
+const COMPUTER_CLICK_TIMEOUT_MS = 45000
 
 /** Picks the Orca desktop app selector `orca computer ... --app` expects on this platform. */
 export function pickOrcaComputerApp(
@@ -1524,8 +1524,16 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
       }
       if (deadline.expired()) return timeoutResult()
       const query = queries[attempt]
-      // Keep enough time after the snapshot to actually click once the tab is found.
-      const snapshotBudget = Math.min(COMPUTER_SNAPSHOT_TIMEOUT_MS, Math.max(1, deadline.remaining() - TAB_CLICK_RESERVE_MS))
+      // Keep enough time after the snapshot to actually click once the tab is found: up to 20% of the
+      // remaining budget (capped at the click timeout), so a 10-20s snapshot plus a 27s click both fit.
+      const clickReserve = Math.min(
+        COMPUTER_CLICK_TIMEOUT_MS,
+        Math.max(TAB_CLICK_MIN_RESERVE_MS, Math.floor(deadline.remaining() * 0.2))
+      )
+      const snapshotBudget = Math.min(
+        COMPUTER_SNAPSHOT_TIMEOUT_MS,
+        Math.max(1, deadline.remaining() - clickReserve)
+      )
       const snap = await runJsonWithin(
         [
           'computer',

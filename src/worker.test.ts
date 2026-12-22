@@ -6,6 +6,7 @@ import * as workerModule from './worker'
 afterEach(() => {
   workerModule.__setCliAdapterForTests(null)
   workerModule.__setCardOpenTimeoutForTests(null)
+  workerModule.__setBackgroundFocusTimeoutForTests(null)
 })
 
 function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
@@ -261,7 +262,7 @@ test('card.open routes remote sessions through the paired CLI focusSession witho
   await worker.deactivate()
 })
 
-test('card.open resolves within its timeout when focusSession hangs, and the worker stays responsive afterwards', async () => {
+test('card.open returns immediately for remote sessions, runs focus in the background, and pushes the outcome', async () => {
   const sessionsRef: { list: LiveSession[] } = {
     list: [
       {
@@ -283,15 +284,18 @@ test('card.open resolves within its timeout when focusSession hangs, and the wor
     ]
   }
   const baseCli = makeMockCli(sessionsRef)
-  let hang = true
+  let focusCalls = 0
+  let releaseFocus: (() => void) | null = null
   workerModule.__setCliAdapterForTests({
     ...baseCli,
     async focusSession() {
-      if (hang) return new Promise(() => {}) // never resolves
-      return { ok: true }
+      focusCalls += 1
+      await new Promise<void>((resolve) => {
+        releaseFocus = resolve
+      })
+      return { ok: true, message: '已在本机 Orca 切到 studio-mac 的会话「调研短信/来电转发飞书方案」' }
     }
   })
-  workerModule.__setCardOpenTimeoutForTests(150)
 
   const worker = await mountWorker(workerModule, { host: mockHost() })
   await worker.request('board.get', { refresh: true })
@@ -299,14 +303,145 @@ test('card.open resolves within its timeout when focusSession hangs, and the wor
   const res = await worker.request('card.open', { id: 'env:studio-mac/remote-hang' })
   const elapsed = Date.now() - started
   assert.equal(res.ok, true)
-  assert.match(res.message || '', /超时|耗时较长/)
+  assert.match(res.message || '', /正在切换/)
   assert.match(res.message || '', /调研短信\/来电转发飞书方案/)
-  assert.ok(elapsed < 1200, `card.open should resolve near its 150ms test deadline, took ${elapsed}ms`)
+  assert.ok(elapsed < 1000, `remote card.open should return immediately, took ${elapsed}ms`)
+  assert.equal(focusCalls, 1)
 
-  // A later board request still works while the old focus promise is stuck.
-  hang = false
+  // The board stays responsive while the background focus is still running.
   const snap = await worker.request('board.get', {})
   assert.equal(snap.cards.length, 1)
+  assert.equal(worker.posts.length, 0)
+
+  // Once the background focus settles, the worker posts one board.changed carrying the focusNotice.
+  releaseFocus?.()
+  await workerModule.__waitForBackgroundFocusForTests()
+  assert.equal(worker.posts.length, 1)
+  assert.equal(worker.posts[0].event, 'board.changed')
+  const pushed = worker.posts[0].payload as { focusNotice?: { tone: string; text: string } }
+  assert.equal(pushed.focusNotice?.tone, 'success')
+  assert.match(pushed.focusNotice?.text || '', /已在本机 Orca 切到 studio-mac 的会话/)
+  assert.ok(worker.logs.some((line) => line.includes('remote focus scheduled')))
+  assert.ok(worker.logs.some((line) => line.includes('remote focus done')))
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('a hanging background remote focus is reported as timed out without blocking the worker', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'env:studio-mac/remote-hang',
+        kind: 'chat',
+        agent: 'dsh',
+        rawState: 'done',
+        worktreeId: 'folder:remote-folder',
+        workspace: 'demo-bot',
+        repo: 'Bots',
+        paneKey: 'p-hang',
+        title: 'demo-bot',
+        botName: 'demo-bot',
+        host: 'studio-mac',
+        chatTitle: '调研短信/来电转发飞书方案',
+        lastAssistantMessage: '远端任务已完成。',
+        updatedAt: 7000
+      }
+    ]
+  }
+  const baseCli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests({
+    ...baseCli,
+    async focusSession() {
+      return new Promise(() => {}) // never resolves
+    }
+  })
+  workerModule.__setBackgroundFocusTimeoutForTests(150)
+
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  await worker.request('board.get', { refresh: true })
+  const res = await worker.request('card.open', { id: 'env:studio-mac/remote-hang' })
+  assert.equal(res.ok, true)
+  assert.match(res.message || '', /正在切换/)
+
+  await workerModule.__waitForBackgroundFocusForTests()
+  assert.equal(worker.posts.length, 1)
+  const pushed = worker.posts[0].payload as { focusNotice?: { tone: string; text: string } }
+  assert.equal(pushed.focusNotice?.tone, 'warning')
+  assert.match(pushed.focusNotice?.text || '', /超时/)
+  assert.match(pushed.focusNotice?.text || '', /调研短信\/来电转发飞书方案/)
+
+  // A later board request still works while the old focus promise is stuck.
+  const snap = await worker.request('board.get', {})
+  assert.equal(snap.cards.length, 1)
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('a newer remote card.open supersedes an older background focus run', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'env:studio-mac/remote-a',
+        kind: 'chat',
+        agent: 'dsh',
+        rawState: 'done',
+        worktreeId: 'folder:remote-folder',
+        workspace: 'demo-bot',
+        repo: 'Bots',
+        paneKey: 'p-a',
+        title: 'demo-bot',
+        botName: 'demo-bot',
+        host: 'studio-mac',
+        chatTitle: '旧会话',
+        lastAssistantMessage: '旧。',
+        updatedAt: 6000
+      },
+      {
+        id: 'env:studio-mac/remote-b',
+        kind: 'chat',
+        agent: 'dsh',
+        rawState: 'done',
+        worktreeId: 'folder:remote-folder',
+        workspace: 'demo-bot',
+        repo: 'Bots',
+        paneKey: 'p-b',
+        title: 'demo-bot',
+        botName: 'demo-bot',
+        host: 'studio-mac',
+        chatTitle: '新会话',
+        lastAssistantMessage: '新。',
+        updatedAt: 6500
+      }
+    ]
+  }
+  const baseCli = makeMockCli(sessionsRef)
+  const releases: Record<string, () => void> = {}
+  workerModule.__setCliAdapterForTests({
+    ...baseCli,
+    async focusSession(s) {
+      const title = s.chatTitle || s.id
+      await new Promise<void>((resolve) => {
+        releases[title] = resolve
+      })
+      return { ok: true, message: `已在本机 Orca 切到 studio-mac 的会话「${title}」` }
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  await worker.request('board.get', { refresh: true })
+  await worker.request('card.open', { id: 'env:studio-mac/remote-a' })
+  await worker.request('card.open', { id: 'env:studio-mac/remote-b' })
+
+  // The older run finishes first: it is superseded and must not post a notice.
+  releases['旧会话']?.()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(worker.posts.length, 0)
+
+  releases['新会话']?.()
+  await workerModule.__waitForBackgroundFocusForTests()
+  assert.equal(worker.posts.length, 1)
+  const pushed = worker.posts[0].payload as { focusNotice?: { text: string } }
+  assert.match(pushed.focusNotice?.text || '', /新会话/)
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
