@@ -30,14 +30,16 @@ import type { BoardSnapshot, ReviewCard, WorkspaceScopeSetting } from './protoco
 
 const ALL_WORKSPACES = '__all__'
 const FOCUSED_WORKSPACE = '__focused__'
+type BoardView = 'review' | 'working'
 
 const board = atom<BoardSnapshot | null>(null)
 const loading = atom<boolean>(true)
+const activeView = atom<BoardView>('review')
 const workspaceFilter = atom<string>('workspaceFilter', ALL_WORKSPACES, { persist: 'plugin' })
 const lastSettingsScope = atom<WorkspaceScopeSetting | null>('lastSettingsScope', null, { persist: 'plugin' })
 const notice = atom<{ tone: 'success' | 'warning' | 'danger' | 'neutral'; text: string } | null>(null)
 const replyingId = atom<string | null>(null)
-const replyDraft = atom<string>('')
+const replyDrafts = atom<Record<string, string>>({})
 const busyIds = atom<Record<string, boolean>>({})
 const expandedId = atom<string | null>(null)
 const expandedUpdatedAt = atom<number>(0)
@@ -45,6 +47,20 @@ const expandedText = atom<string>('')
 const loadingDetail = atom<boolean>(false)
 
 let detailSeq = 0
+const replySeqById: Record<string, number> = {}
+
+function setDraftForCard(id: string, value: string): void {
+  update(replyDrafts, (prev) => ({ ...prev, [id]: value }))
+}
+
+function clearDraftForCard(id: string): void {
+  update(replyDrafts, (prev) => {
+    if (!(id in prev)) return prev
+    const next = { ...prev }
+    delete next[id]
+    return next
+  })
+}
 
 function setBusy(id: string, flag: boolean): void {
   update(busyIds, (prev) => {
@@ -84,7 +100,7 @@ function reconcileTransientUi(snap: BoardSnapshot): void {
     // Only discard an unsent reply draft if the card is gone or explicitly completed (preserve draft during transient flickers).
     if (!card || card.bucket === 'done') {
       set(replyingId, null)
-      set(replyDraft, '')
+      clearDraftForCard(repId)
     }
   }
   const expId = read(expandedId)
@@ -118,20 +134,23 @@ async function fetchBoard(refresh: boolean): Promise<void> {
   }
 }
 
-async function handleComplete(id: string): Promise<void> {
-  setBusy(id, true)
+async function handleComplete(card: ReviewCard): Promise<void> {
+  setBusy(card.id, true)
   try {
-    const res = await plugin.request('card.complete', { id })
+    const res = await plugin.request(
+      'card.complete',
+      card.reviewVersion ? { id: card.id, reviewVersion: card.reviewVersion } : { id: card.id }
+    )
     if (res.snapshot) applySnapshot(res.snapshot)
     if (res.ok) {
       set(notice, null)
     } else {
-      set(notice, { tone: 'danger', text: res.message || '确认完成失败' })
+      set(notice, { tone: 'warning', text: res.message || '确认完成失败' })
     }
   } catch (err) {
     set(notice, { tone: 'danger', text: `确认完成失败：${(err as Error).message}` })
   } finally {
-    setBusy(id, false)
+    setBusy(card.id, false)
   }
 }
 
@@ -152,15 +171,12 @@ async function handleReopen(id: string): Promise<void> {
   }
 }
 
-async function handleOpen(id: string): Promise<void> {
+async function handleOpen({ id, reviewVersion }: Pick<ReviewCard, 'id' | 'reviewVersion'>, parentId?: string): Promise<void> {
   setBusy(id, true)
   try {
-    const res = await plugin.request('card.open', { id })
-    if (res.message) {
-      set(notice, { tone: res.ok ? 'neutral' : 'warning', text: res.message })
-    } else if (res.ok) {
-      set(notice, null)
-    }
+    const res = await plugin.request('card.open', parentId ? { id, parentId } : reviewVersion ? { id, reviewVersion } : { id })
+    if (res.snapshot) applySnapshot(res.snapshot)
+    set(notice, res.ok ? null : { tone: 'warning', text: res.message || '未能打开原对话，请重试' })
   } catch (err) {
     set(notice, { tone: 'danger', text: `打开工作区失败：${(err as Error).message}` })
   } finally {
@@ -199,15 +215,24 @@ async function handleToggleDetail(card: ReviewCard): Promise<void> {
 }
 
 async function handleSendReply(id: string): Promise<void> {
-  const text = read(replyDraft).trim()
+  const rawDraft = read(replyDrafts)[id] ?? ''
+  const text = rawDraft.trim()
   if (!text) return
+  const submitSeq = (replySeqById[id] ?? 0) + 1
+  replySeqById[id] = submitSeq
   setBusy(id, true)
   try {
     const res = await plugin.request('card.reply', { id, text })
     if (res.snapshot) applySnapshot(res.snapshot)
     if (res.ok) {
-      set(replyingId, null)
-      set(replyDraft, '')
+      // Only clear THIS card's draft if it has not been edited since submission,
+      // and never close another card's open reply input!
+      if (replySeqById[id] === submitSeq && (read(replyDrafts)[id] ?? '') === rawDraft) {
+        clearDraftForCard(id)
+      }
+      if (read(replyingId) === id) {
+        set(replyingId, null)
+      }
       set(notice, null)
     } else {
       set(notice, { tone: 'danger', text: res.message || '发送回复失败' })
@@ -222,7 +247,8 @@ async function handleSendReply(id: string): Promise<void> {
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('board.changed', (snap) => {
-      applySnapshot(snap)
+      if (snap) applySnapshot(snap)
+      else void fetchBoard(false)
     })
   )
   void fetchBoard(true)
@@ -240,7 +266,7 @@ function ReviewCardView({
   const isExpanded = read(expandedId) === card.id
   const detail = read(expandedText)
   const detailLoading = read(loadingDetail)
-  const draft = read(replyDraft)
+  const draft = read(replyDrafts)[card.id] ?? ''
   const displayTime = card.reviewSinceAt ?? card.updatedAt
 
   return (
@@ -253,12 +279,16 @@ function ReviewCardView({
       background="card"
     >
       <Row justify="between" align="center" gap="xs">
-        <Text weight="semibold" truncate>
-          {card.title}
-        </Text>
-        <Badge tone={card.needsDecision ? 'danger' : 'warning'}>
-          {card.needsDecision ? '需你拍板' : '待审查'}
-        </Badge>
+        <Box grow minWidth={0}>
+          <Text weight="semibold" truncate>
+            {card.title}
+          </Text>
+        </Box>
+        <Box shrink={false}>
+          <Badge tone={card.needsDecision ? 'danger' : card.viewed ? 'success' : 'warning'}>
+            {card.needsDecision ? '需你拍板' : card.viewed ? '已看' : '未看'}
+          </Badge>
+        </Box>
       </Row>
 
       <Row justify="between" align="center" gap="xs" wrap>
@@ -292,7 +322,7 @@ function ReviewCardView({
             variant="solid"
             icon="check"
             disabled={isBusy}
-            onPress={() => handleComplete(card.id)}
+            onPress={() => handleComplete(card)}
           >
             确认完成
           </Button>
@@ -303,9 +333,9 @@ function ReviewCardView({
           variant={card.needsDecision ? 'solid' : 'outline'}
           icon="open-external"
           disabled={isBusy}
-          onPress={() => handleOpen(card.id)}
+          onPress={() => handleOpen(card)}
         >
-          {card.needsDecision ? '去处理' : '去查看'}
+          去查看
         </Button>
         {card.kind === 'chat' ? (
           <Button
@@ -316,10 +346,8 @@ function ReviewCardView({
             onPress={() => {
               if (isReplying) {
                 set(replyingId, null)
-                set(replyDraft, '')
               } else {
                 set(replyingId, card.id)
-                set(replyDraft, '')
               }
             }}
           >
@@ -342,7 +370,10 @@ function ReviewCardView({
               placeholder="输入回复，回车发送"
               value={draft}
               disabled={isBusy}
-              onChange={(val) => set(replyDraft, val)}
+              onChange={(val) => {
+                replySeqById[card.id] = (replySeqById[card.id] ?? 0) + 1
+                setDraftForCard(card.id, val)
+              }}
               onSubmit={() => handleSendReply(card.id)}
             />
           </Box>
@@ -363,37 +394,156 @@ function ReviewCardView({
 
 function WorkingCardView({ card }: { card: ReviewCard }) {
   const isBusy = Boolean(read(busyIds)[card.id])
+  const isReplying = read(replyingId) === card.id
+  const draft = read(replyDrafts)[card.id] ?? ''
   const reviewerTag = card.delegatedReviewerName
-    ? card.delegatedReviewerName.length <= 8
+    ? card.delegatedReviewerName.length <= 10
       ? `交 ${card.delegatedReviewerName} 审`
       : '交上游主控审'
     : null
-  const statusLabel =
-    card.activeChildCount > 0 && card.rawState !== 'working'
-      ? `等 ${card.activeChildCount} 个子任务`
+  const badgeTone: 'warning' | 'success' | 'accent' = card.handoffStalled
+    ? 'warning'
+    : card.canTalkToMain
+      ? 'success'
+      : 'accent'
+  const badgeLabel = card.handoffStalled
+    ? '仍等汇总'
+    : card.canTalkToMain
+      ? '可对话'
       : card.waitingForChildren && card.rawState !== 'working'
-        ? '子任务收尾中'
-        : card.activeChildCount > 0
-          ? `进行中 / ${card.activeChildCount} 子任务`
-          : reviewerTag ?? '进行中'
+        ? '收尾中'
+        : '进行中'
+  const children = card.activeChildren
+  const count = children?.length ?? card.activeChildCount
+  const childNamesLine = !children &&
+    card.activeChildTitles && card.activeChildTitles.length > 0
+      ? card.activeChildCount > card.activeChildTitles.length
+        ? `${card.activeChildTitles.join('、')} 等 ${card.activeChildCount} 项`
+        : card.activeChildTitles.join('、')
+      : null
+
   return (
-    <Box direction="column" gap="xs" padding="sm" border radius="md" background="muted">
+    <Box
+      direction="column"
+      gap="xs"
+      padding="sm"
+      border={card.handoffStalled ? 'warning' : true}
+      radius="md"
+      background="card"
+    >
       <Row justify="between" align="center" gap="xs">
-        <Text weight="medium" truncate>
-          {card.title}
-        </Text>
-        <Badge tone="accent">{statusLabel}</Badge>
+        <Box grow minWidth={0}>
+          <Text weight="semibold" truncate>
+            {card.title}
+          </Text>
+        </Box>
+        <Box shrink={false}>
+          <Badge tone={badgeTone}>{badgeLabel}</Badge>
+        </Box>
       </Row>
+
       <Row justify="between" align="center" gap="xs" wrap>
         <Text size="xs" muted>
           {card.workspace} / {agentLabel(card.agent)}
-          {card.updatedAt > 0 ? ' / ' : ''}
-          {card.updatedAt > 0 ? <RelativeTime at={card.updatedAt} muted /> : null}
+          {reviewerTag ? ` · ${reviewerTag}` : ''}
         </Text>
-        <Button size="xs" variant="ghost" icon="open-external" disabled={isBusy} onPress={() => handleOpen(card.id)}>
+        {card.updatedAt > 0 ? (
+          <Text size="xs" muted>
+            <RelativeTime at={card.updatedAt} muted />
+          </Text>
+        ) : null}
+      </Row>
+
+      {card.activeChildCount > 0 ? (
+        <Box direction="column" gap="xs" padding="xs" radius="sm" background="muted">
+          <Row justify="between" align="center" gap="xs" wrap>
+            <Text size="xs" weight="medium" tone={card.canTalkToMain ? 'success' : 'accent'}>
+              {count > 0 ? (card.rawState === 'working' ? '主控与 ' : '') + count + ' 个子助手执行中'
+                : card.backgroundCount ? '后台任务执行中' : '下级任务另列'}
+            </Text>
+            {card.canTalkToMain ? (
+              <Text size="xs" muted>
+                主控空闲，随时可聊
+              </Text>
+            ) : null}
+          </Row>
+          {children?.map(child => (
+            <Row key={child.id} align="center" gap="xs">
+              <Box direction="column" grow minWidth={0}>
+                <Text size="sm" weight="medium">{child.title}</Text>
+                <Text size="xs" muted>
+                  {child.state === 'working' ? '进行中' : child.state === 'starting' ? '待启动' : '需你拍板'}
+                  {' · '}{agentLabel(child.agent)}
+                  {child.workspace !== card.workspace ? ' · ' + child.workspace : ''}
+                  {children.some(other => other.id !== child.id && other.title === child.title)
+                    ? ' · ' + child.id.replace(/^.*:/, '').slice(0, 8) : ''}
+                </Text>
+              </Box>
+              <Box shrink={false}>
+                <Button size="xs" variant="outline" disabled={Boolean(read(busyIds)[child.id])}
+                  onPress={() => handleOpen(child, card.id)}>去查看</Button>
+              </Box>
+            </Row>
+          ))}
+          {childNamesLine ? (
+            <Text size="xs" muted truncate>
+              {childNamesLine}
+            </Text>
+          ) : null}
+        </Box>
+      ) : null}
+
+      <Row gap="xs" align="center" wrap>
+        <Button size="xs" variant="outline" icon="open-external" disabled={isBusy} onPress={() => handleOpen(card)}>
           去查看
         </Button>
+        {card.kind === 'chat' ? (
+          <Button
+            size="xs"
+            variant={card.canTalkToMain ? 'outline' : 'ghost'}
+            tone={card.canTalkToMain ? 'success' : undefined}
+            icon="edit"
+            disabled={isBusy}
+            onPress={() => {
+              if (isReplying) {
+                set(replyingId, null)
+              } else {
+                set(replyingId, card.id)
+              }
+            }}
+          >
+            {isReplying ? '收起' : card.canTalkToMain ? '和主控说话' : '回复'}
+          </Button>
+        ) : null}
       </Row>
+
+      {isReplying ? (
+        <Row gap="xs" align="center">
+          <Box grow>
+            <Input
+              label="快捷回复"
+              labelHidden
+              placeholder={card.canTalkToMain ? '直接发消息给主控，回车发送' : '输入回复，回车发送'}
+              value={draft}
+              disabled={isBusy}
+              onChange={(val) => {
+                replySeqById[card.id] = (replySeqById[card.id] ?? 0) + 1
+                setDraftForCard(card.id, val)
+              }}
+              onSubmit={() => handleSendReply(card.id)}
+            />
+          </Box>
+          <Button
+            size="xs"
+            tone="accent"
+            variant="solid"
+            disabled={isBusy || !draft.trim()}
+            onPress={() => handleSendReply(card.id)}
+          >
+            发送
+          </Button>
+        </Row>
+      ) : null}
     </Box>
   )
 }
@@ -401,6 +551,7 @@ function WorkingCardView({ card }: { card: ReviewCard }) {
 export default function Panel() {
   const snap = read(board)
   const isLoading = read(loading)
+  const currentView = read(activeView)
   const selectedWs = read(workspaceFilter)
   const msg = read(notice)
 
@@ -461,15 +612,37 @@ export default function Panel() {
 
   const reviewCards = visibleCards.filter((c) => c.bucket === 'review')
   const workingCards = visibleCards.filter((c) => c.bucket === 'working')
-  const doneCards = visibleCards.filter((c) => c.bucket === 'done')
+  const doneCards = visibleCards.filter((c) => c.bucket === 'done' && c.rawState !== 'working')
 
   return (
     <Stack gap="md">
       <Row justify="between" align="center" gap="xs">
         <Row gap="xs" align="center" wrap>
           <Heading level={2}>审查看板</Heading>
-          <Badge tone={reviewCards.length > 0 ? 'warning' : 'success'}>待审 {reviewCards.length}</Badge>
-          {workingCards.length > 0 ? <Badge tone="accent">进行中 {workingCards.length}</Badge> : null}
+          <Button
+            size="xs"
+            variant={currentView === 'review' ? 'solid' : 'outline'}
+            tone={currentView === 'review' ? (reviewCards.length > 0 ? 'warning' : 'success') : 'neutral'}
+            tooltip="只看等待你审查或拍板的对话"
+            onPress={() => {
+              set(activeView, 'review')
+              set(notice, null)
+            }}
+          >
+            {`待审 ${reviewCards.length}`}
+          </Button>
+          <Button
+            size="xs"
+            variant={currentView === 'working' ? 'solid' : 'outline'}
+            tone={currentView === 'working' ? 'accent' : 'neutral'}
+            tooltip="只看正在运行或等待子任务的对话"
+            onPress={() => {
+              set(activeView, 'working')
+              set(notice, null)
+            }}
+          >
+            {`进行中 ${workingCards.length}`}
+          </Button>
         </Row>
         <IconButton
           icon="refresh"
@@ -507,61 +680,73 @@ export default function Panel() {
         </Callout>
       ) : null}
 
-      <Stack gap="sm">
-        <Row justify="between" align="center">
-          <Heading level={3}>待我审查</Heading>
-          <Text size="xs" muted>
-            {reviewCards.length} 条
-          </Text>
-        </Row>
+      {currentView === 'review' ? (
+        <Stack gap="sm">
+          <Row justify="between" align="center">
+            <Heading level={3}>待我审查</Heading>
+            <Text size="xs" muted>
+              {reviewCards.length} 条
+            </Text>
+          </Row>
 
-        {reviewCards.length === 0 ? (
-          <EmptyState
-            icon="check"
-            title={effectiveWorkspace ? `「${effectiveWorkspace}」暂无待审查` : '暂无待审查对话'}
-            description={
-              effectiveWorkspace && data.counts.review > 0
-                ? `其他工作区还有 ${data.counts.review} 条待审查对话。`
-                : '助手回复后会自动停在这里，直到你回复或手动点「确认完成」。'
-            }
-          >
-            {effectiveWorkspace && data.counts.review > 0 ? (
-              <Button size="xs" variant="outline" onPress={() => set(workspaceFilter, ALL_WORKSPACES)}>
-                {`查看全部工作区（${data.counts.review}）`}
-              </Button>
-            ) : null}
-          </EmptyState>
-        ) : (
-          <Stack gap="xs">
-            {reviewCards.map((card) => (
-              <ReviewCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} />
-            ))}
-          </Stack>
-        )}
-      </Stack>
+          {reviewCards.length === 0 ? (
+            <EmptyState
+              icon="check"
+              title={effectiveWorkspace ? `「${effectiveWorkspace}」暂无待审查` : '暂无待审查对话'}
+              description={
+                effectiveWorkspace && data.counts.review > 0
+                  ? `其他工作区还有 ${data.counts.review} 条待审查对话。`
+                  : '助手回复后会自动停在这里，直到你回复或手动点「确认完成」。'
+              }
+            >
+              {effectiveWorkspace && data.counts.review > 0 ? (
+                <Button size="xs" variant="outline" onPress={() => set(workspaceFilter, ALL_WORKSPACES)}>
+                  {`查看全部工作区（${data.counts.review}）`}
+                </Button>
+              ) : null}
+            </EmptyState>
+          ) : (
+            <Stack gap="xs">
+              {reviewCards.map((card) => (
+                <ReviewCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} />
+              ))}
+            </Stack>
+          )}
+        </Stack>
+      ) : (
+        <Stack gap="sm">
+          <Row justify="between" align="center">
+            <Heading level={3}>进行中</Heading>
+            <Text size="xs" muted>
+              {workingCards.length} 条
+            </Text>
+          </Row>
 
-      <Separator />
-
-      <Stack gap="sm">
-        <Row justify="between" align="center">
-          <Heading level={3}>进行中</Heading>
-          <Text size="xs" muted>
-            {workingCards.length} 条
-          </Text>
-        </Row>
-
-        {workingCards.length === 0 ? (
-          <Text size="xs" muted>
-            当前没有正在运行的对话。
-          </Text>
-        ) : (
-          <Stack gap="xs">
-            {workingCards.map((card) => (
-              <WorkingCardView key={card.id} card={card} />
-            ))}
-          </Stack>
-        )}
-      </Stack>
+          {workingCards.length === 0 ? (
+            <EmptyState
+              icon="activity"
+              title={effectiveWorkspace ? `「${effectiveWorkspace}」暂无进行中对话` : '当前没有正在运行的对话'}
+              description={
+                effectiveWorkspace && data.counts.working > 0
+                  ? `其他工作区还有 ${data.counts.working} 条正在运行的对话。`
+                  : '正在运行或等待子任务收尾的对话会显示在这里。'
+              }
+            >
+              {effectiveWorkspace && data.counts.working > 0 ? (
+                <Button size="xs" variant="outline" onPress={() => set(workspaceFilter, ALL_WORKSPACES)}>
+                  {`查看全部工作区（${data.counts.working}）`}
+                </Button>
+              ) : null}
+            </EmptyState>
+          ) : (
+            <Stack gap="xs">
+              {workingCards.map((card) => (
+                <WorkingCardView key={card.id} card={card} />
+              ))}
+            </Stack>
+          )}
+        </Stack>
+      )}
 
       {data.settings.showCompleted ? (
         <Stack gap="xs">

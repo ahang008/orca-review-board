@@ -32,13 +32,63 @@ export default defineCheck({
       'board.get': () => makeSnapshot()
     }
   },
+  coordinator_deliverables: {
+    requests: {
+      'board.get': () => makeSnapshot({
+        cards: [{
+          id: 'writing', kind: 'chat', agent: 'codex', rawState: 'working', bucket: 'review',
+          needsDecision: false, activeChildCount: 1, waitingForChildren: false,
+          worktreeId: 'writing', workspace: '内容写作', repo: '内容写作', paneKey: 'writing',
+          title: '内容写作主控', replyPreview: '长文已按原稿重排，保留了开头的个人经历。',
+          updatedAt: now, reviewSinceAt: now, completedAt: null,
+          viewed: false, viewedAt: null, reviewVersion: 'writing-v1'
+        }],
+        workspaces: [{ name: '内容写作', repo: '内容写作', reviewCount: 1, workingCount: 0 }],
+        focusedWorkspace: '内容写作', counts: { review: 1, working: 0, done: 0 }
+      })
+    }
+  },
+  multi_project_review: {
+    requests: {
+      'board.get': () => makeSnapshot({
+        cards: [{
+          viewed: false, viewedAt: null, reviewVersion: 'founder-v1',
+          id: 'founder', kind: 'chat', agent: 'codex', rawState: 'done', bucket: 'review',
+          needsDecision: false, activeChildCount: 0, waitingForChildren: false,
+          worktreeId: 'home', workspace: '协调工作区', repo: 'Bots', paneKey: 'founder',
+          title: 'coordinator-bot', replyPreview: '已整理本周安排，请确认明天的优先顺序。',
+          updatedAt: now, reviewSinceAt: now, completedAt: null
+        }, {
+          id: 'food', kind: 'chat', agent: 'codex', rawState: 'working', bucket: 'review',
+          needsDecision: false, activeChildCount: 1, waitingForChildren: false,
+          worktreeId: 'fx', workspace: '甲项', repo: '甲项', paneKey: 'food',
+          title: '甲项主控台', replyPreview: '接口试验已完成，建议先保留按次查询。',
+          updatedAt: now, reviewSinceAt: now, completedAt: null,
+          viewed: false, viewedAt: null, reviewVersion: 'food-v1'
+        }, {
+          id: 'video', kind: 'chat', agent: 'codex', rawState: 'done', bucket: 'review',
+          needsDecision: false, activeChildCount: 0, waitingForChildren: false,
+          worktreeId: 'video', workspace: '视频封面制作', repo: '视频', paneKey: 'video',
+          title: '横竖封面制作', replyPreview: '封面已交付，请核对标题和构图。',
+          updatedAt: now, reviewSinceAt: now, completedAt: null,
+          viewed: true, viewedAt: now, reviewVersion: 'video-v1'
+        }],
+        workspaces: [
+          { name: '协调工作区', repo: 'Bots', reviewCount: 1, workingCount: 0 },
+          { name: '甲项', repo: '甲项', reviewCount: 1, workingCount: 0 },
+          { name: '视频封面制作', repo: '视频', reviewCount: 1, workingCount: 0 }
+        ],
+        focusedWorkspace: '协调工作区', counts: { review: 3, working: 0, done: 0 }
+      })
+    }
+  },
   review_queue: {
     requests: {
       'board.get': () =>
         makeSnapshot({
           cards: [
             {
-              id: 's-1',
+              id: 's-1', viewed: false, viewedAt: null, reviewVersion: 'decision',
               kind: 'chat',
               agent: 'antigravity',
               rawState: 'waiting',
@@ -57,7 +107,14 @@ export default defineCheck({
               completedAt: null
             },
             {
-              id: 's-2',
+              id: 's-unread', kind: 'chat', agent: 'codex', rawState: 'done', bucket: 'review',
+              viewed: false, viewedAt: null, reviewVersion: 'doc-v1', needsDecision: false,
+              activeChildCount: 0, waitingForChildren: false, worktreeId: 'wt-2', workspace: '后端接口服务',
+              repo: 'acme-platform', paneKey: 'p-doc', title: '接口文档核对', replyPreview: '示例和返回字段已核对。',
+              updatedAt: now, reviewSinceAt: now, completedAt: null
+            },
+            {
+              id: 's-2', viewed: true, viewedAt: now, reviewVersion: 'auth-v1',
               kind: 'chat',
               agent: 'antigravity',
               rawState: 'done',
@@ -70,13 +127,13 @@ export default defineCheck({
               repo: 'acme-platform',
               paneKey: 'p-2',
               title: '登录鉴权中间件重构',
-              replyPreview: '已完成会话刷新与权限中间件拆分，42 项集成测试全部通过，可以开始代码审查。',
+              replyPreview: '已完成会话刷新与权限中间件拆分，42 项集成测试均符合预期，可以开始代码审查。',
               updatedAt: now - 12 * 60 * 1000,
               reviewSinceAt: now - 12 * 60 * 1000,
               completedAt: null
             },
             {
-              id: 's-3',
+              id: 's-3', viewed: false, viewedAt: null,
               kind: 'chat',
               agent: 'codex',
               rawState: 'done',
@@ -95,7 +152,7 @@ export default defineCheck({
               completedAt: null
             },
             {
-              id: 's-4',
+              id: 's-4', viewed: false, viewedAt: null,
               kind: 'chat',
               agent: 'claude',
               rawState: 'done',
@@ -114,7 +171,7 @@ export default defineCheck({
               completedAt: now - 60 * 60 * 1000
             }
           ],
-          counts: { review: 2, working: 1, done: 1 }
+          counts: { review: 3, working: 1, done: 1 }
         })
     }
   },
@@ -131,7 +188,7 @@ export default defineCheck({
           },
           cards: [
             {
-              id: 's-4',
+              id: 's-4', viewed: false, viewedAt: null,
               kind: 'chat',
               agent: 'claude',
               rawState: 'done',

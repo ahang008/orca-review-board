@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "review-board",
   "name": "对话审查看板",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "把助手已回复的对话留在「待我审查」中间态，直到你回复或手动确认完成；支持按工作区筛选、快捷回复与底栏提醒，已完成模块默认隐藏。",
   "license": "MIT",
   "repository": "https://github.com/ahang008/orca-review-board",

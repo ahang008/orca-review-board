@@ -1,4 +1,16 @@
 // Minimal Node.js declarations so `tsc --noEmit` works cleanly without installing @types/node.
+declare module 'node:buffer' {
+  export const Buffer: {
+    from(value: string, encoding: 'base64'): Uint8Array
+    byteLength(value: string): number
+  }
+}
+
+declare module 'node:zlib' {
+  export function gzipSync(input: string): { toString(encoding: 'base64'): string }
+  export function gunzipSync(input: Uint8Array): { toString(encoding: 'utf8'): string }
+}
+
 declare module 'node:child_process' {
   export interface ExecFileOptions {
     cwd?: string
@@ -19,6 +31,7 @@ declare module 'node:fs' {
 }
 
 declare module 'node:os' {
+  export function homedir(): string
   export function tmpdir(): string
 }
 
