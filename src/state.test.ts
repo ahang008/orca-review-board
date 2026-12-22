@@ -1,15 +1,28 @@
 import { assert, describe, test } from 'orca/testing'
 import type { LiveSession } from './protocol'
 import {
+  applyBotChatTitles,
   applyWorktreeHierarchy,
+  buildBotChatTitleMap,
+  buildChatFocusCandidates,
+  createOrcaCliAdapter,
   extractSessionIdFromPaneKey,
   findChatElementInTree,
   findChatElementsInTree,
   formatSessionRef,
+  parseRemoteEnvironmentNames,
   parseDelegatedLaunchPrompt,
   parseInterAgentPrompt,
+  parseScopedSessionId,
+  pickOrcaComputerApp,
+  pickWorkspaceIdForSession,
+  raceWithTimeout,
+  scopedSessionId,
+  sessionDisplayTitle,
   shouldFallbackToNextClickCandidate,
-  shouldRetryClickWithRestoreWindow
+  shouldRetryClickWithRestoreWindow,
+  TIMEOUT,
+  withEnvironment
 } from './orcaCli'
 import {
   buildCards,
@@ -1583,5 +1596,449 @@ describe('review state machine', () => {
     assert.equal(swParsed?.fromStructWorkerHandle, 'structworker_80000001-aaaa-4aaa-8aaa-000000000003')
     const dispParsed = parseInterAgentPrompt('──── From: DISPATCH (dispatch:ctx_sub_latest) (handoff) ──── hi')
     assert.equal(dispParsed?.fromDispatchHandle, 'dispatch:ctx_sub_latest')
+  })
+
+  test('remote environment helpers scope ids, parse env list, and append --environment flags', () => {
+    assert.equal(scopedSessionId('abc-123'), 'abc-123')
+    assert.equal(scopedSessionId('abc-123', 'local'), 'abc-123')
+    assert.equal(scopedSessionId('abc-123', 'studio-mac'), 'env:studio-mac/abc-123')
+    assert.deepEqual(parseScopedSessionId('abc-123'), { rawId: 'abc-123' })
+    assert.deepEqual(parseScopedSessionId('env:studio-mac/abc-123'), { environment: 'studio-mac', rawId: 'abc-123' })
+    assert.equal(formatSessionRef('env:studio-mac/abc-123'), 'orca_session_id:abc-123')
+    assert.deepEqual(withEnvironment(['agent', 'list', '--json'], undefined), ['agent', 'list', '--json'])
+    assert.deepEqual(withEnvironment(['agent', 'list', '--json'], 'studio-mac'), [
+      'agent',
+      'list',
+      '--json',
+      '--environment',
+      'studio-mac'
+    ])
+    assert.deepEqual(
+      parseRemoteEnvironmentNames({
+        environments: [
+          { name: 'local' },
+          { name: 'studio-mac' },
+          { name: '' },
+          { name: 'studio-mac' },
+          { name: ' win-box ' }
+        ]
+      }),
+      ['studio-mac', 'win-box']
+    )
+  })
+
+  test('remote sessions keep their host tag through per-environment hierarchy enrichment', () => {
+    const remoteSessions: LiveSession[] = [
+      session({
+        id: 'env:studio-mac/11111111-1111-4111-8111-111111111111',
+        worktreeId: 'folder:22222222-2222-4222-8222-222222222222',
+        workspace: 'demo-bot',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-11111111-1111-4111-8111-111111111111:conv-1',
+        host: 'studio-mac'
+      })
+    ]
+    const enriched = applyWorktreeHierarchy(
+      remoteSessions,
+      [
+        {
+          worktreeId: 'folder:22222222-2222-4222-8222-222222222222',
+          repo: 'Bots',
+          bot: 'demo-bot',
+          displayName: 'demo-bot',
+          agents: [
+            {
+              orcaSessionId: '11111111-1111-4111-8111-111111111111',
+              paneKey: 'structured-agent-session-11111111-1111-4111-8111-111111111111:conv-1',
+              state: 'done',
+              children: []
+            }
+          ]
+        }
+      ],
+      [],
+      Date.now() - 1000
+    )
+    assert.equal(enriched[0].host, 'studio-mac')
+    assert.equal(enriched[0].botName, 'demo-bot')
+    assert.equal(enriched[0].activeChildCount, 0)
+  })
+
+  test('pickOrcaComputerApp resolves the Orca desktop app on Windows/macOS and pickWorkspaceIdForSession matches local or folder workspaces', () => {
+    const apps = [
+      { name: 'Feishu', bundleId: 'Feishu', isRunning: true },
+      { name: 'Orca', bundleId: 'Orca', isRunning: true }
+    ]
+    assert.equal(pickOrcaComputerApp(apps, 'win32'), 'Orca')
+    assert.equal(pickOrcaComputerApp(apps, 'darwin'), 'com.stablyai.orca')
+    assert.equal(pickOrcaComputerApp([], 'win32'), 'Orca')
+
+    const workspaces = [
+      { id: 'identity:wt2:local:abc', name: 'main', project: 'demo', path: '/repo', hostId: 'local' }
+    ]
+    assert.equal(
+      pickWorkspaceIdForSession({ worktreeId: 'identity:wt2:local:abc', workspace: 'main', repo: 'demo' }, workspaces),
+      'identity:wt2:local:abc'
+    )
+    assert.equal(
+      pickWorkspaceIdForSession({ worktreeId: 'folder:remote-folder', workspace: 'demo-bot', repo: 'Bots' }, workspaces),
+      'folder:remote-folder'
+    )
+    assert.equal(
+      pickWorkspaceIdForSession({ worktreeId: 'remote::/path', workspace: 'other', repo: 'other' }, workspaces),
+      null
+    )
+
+    // Bot chat tabs show a summary suffix (`<title>, 支线聊天：…`) instead of `关闭选项卡`.
+    const botTabTree = '141 sortable 日常统筹主聊天, 支线聊天：与此 bot 讨论另一个话题'
+    assert.deepEqual(findChatElementInTree(botTabTree, '日常统筹主聊天'), { index: 141, via: 'tab' })
+  })
+
+  test('bot chat titles map to scoped session ids and drive focus candidates and duplicate tab matching', () => {
+    const remoteChats = [
+      { id: '11111111-1111-4111-8111-111111111111', title: '调研短信/来电转发飞书方案', home: false, closed: false },
+      { id: '22222222-2222-4222-8222-222222222222', title: 'Home', home: true, closed: false },
+      { id: '33333333-3333-4333-8333-333333333333', title: '', home: false, closed: false }
+    ]
+    const titleMap = buildBotChatTitleMap(remoteChats, 'studio-mac')
+    assert.equal(
+      titleMap.get('env:studio-mac/11111111-1111-4111-8111-111111111111'),
+      '调研短信/来电转发飞书方案'
+    )
+    assert.equal(titleMap.get('env:studio-mac/22222222-2222-4222-8222-222222222222'), 'Home')
+    assert.equal(titleMap.size, 2)
+    assert.equal(buildBotChatTitleMap(remoteChats, undefined).get('11111111-1111-4111-8111-111111111111'), '调研短信/来电转发飞书方案')
+
+    // Remote bot sessions (all titled `demo-bot` by agent list) get their real chat title attached.
+    const remoteSessions: LiveSession[] = [
+      session({
+        id: 'env:studio-mac/11111111-1111-4111-8111-111111111111',
+        title: 'demo-bot',
+        workspace: 'demo-bot',
+        botName: 'demo-bot',
+        host: 'studio-mac'
+      }),
+      session({
+        id: 'env:studio-mac/22222222-2222-4222-8222-222222222222',
+        title: 'demo-bot',
+        workspace: 'demo-bot',
+        botName: 'demo-bot',
+        host: 'studio-mac'
+      }),
+      session({ id: 'env:studio-mac/99999999-9999-4999-8999-999999999999', title: 'demo-bot', workspace: 'demo-bot', botName: 'demo-bot', host: 'studio-mac' })
+    ]
+    const withTitles = applyBotChatTitles(remoteSessions, remoteChats, 'studio-mac')
+    assert.equal(withTitles[0].chatTitle, '调研短信/来电转发飞书方案')
+    assert.equal(withTitles[0].title, 'demo-bot')
+    assert.equal(withTitles[1].chatTitle, 'Home')
+    assert.equal(withTitles[2].chatTitle, undefined)
+
+    // Candidate order: real chat title first, deduped fallbacks (activityTitle, title, botName, workspace).
+    assert.deepEqual(
+      buildChatFocusCandidates({
+        chatTitle: '调研短信/来电转发飞书方案',
+        activityTitle: '',
+        title: 'demo-bot',
+        botName: 'demo-bot',
+        workspace: 'demo-bot'
+      }),
+      ['调研短信/来电转发飞书方案', 'demo-bot']
+    )
+    // Home maps to the UI label `主聊天` first, keeping `Home` as fallback.
+    assert.deepEqual(
+      buildChatFocusCandidates({ chatTitle: 'Home', title: 'demo-bot', botName: 'demo-bot', workspace: 'demo-bot' }),
+      ['主聊天', 'Home Chat', 'Home', 'demo-bot']
+    )
+    // Without a chat title, old fallback order is preserved.
+    assert.deepEqual(
+      buildChatFocusCandidates({
+        title: '登录鉴权中间件重构',
+        activityTitle: '接口迁移',
+        botName: undefined,
+        workspace: '后端接口服务'
+      }),
+      ['接口迁移', '登录鉴权中间件重构', '后端接口服务']
+    )
+    assert.equal(sessionDisplayTitle({ chatTitle: '调研短信/来电转发飞书方案', title: 'demo-bot', workspace: 'demo-bot' }), '调研短信/来电转发飞书方案')
+    assert.equal(sessionDisplayTitle({ chatTitle: 'Home', title: 'demo-bot', workspace: 'demo-bot' }), 'demo-bot')
+    assert.equal(sessionDisplayTitle({ title: '', workspace: 'demo-bot' }), 'demo-bot')
+
+    // Several tabs share the generic `demo-bot` title; the real chat title selects the exact tab,
+    // and matching a generic name returns all duplicate tab candidates (already ordered by index).
+    const duplicateTabs = [
+      '131 sortable demo-bot 关闭选项卡 demo-bot',
+      '137 sortable 调研短信/来电转发飞书方案, 支线聊天：与此 bot 讨论另一个话题',
+      '143 sortable 启动好了跟我说, 支线聊天：与此 bot 讨论另一个话题'
+    ].join('\n')
+    assert.deepEqual(findChatElementInTree(duplicateTabs, '调研短信/来电转发飞书方案'), { index: 137, via: 'tab' })
+    assert.deepEqual(findChatElementsInTree(duplicateTabs, 'demo-bot'), [{ index: 131, via: 'tab' }])
+    assert.deepEqual(findChatElementsInTree(duplicateTabs, '启动好了跟我说'), [{ index: 143, via: 'tab' }])
+  })
+
+  test('raceWithTimeout resolves TIMEOUT or the value and rethrows errors', async () => {
+    assert.equal(
+      await raceWithTimeout(new Promise<number>((resolve) => setTimeout(() => resolve(7), 5)), 100),
+      7
+    )
+    assert.equal(
+      await raceWithTimeout(new Promise<number>((resolve) => setTimeout(() => resolve(7), 80)), 10),
+      TIMEOUT
+    )
+    let rejected = false
+    try {
+      await raceWithTimeout(Promise.reject(new Error('boom')), 100)
+    } catch (err) {
+      rejected = (err as Error).message === 'boom'
+    }
+    assert.equal(rejected, true)
+  })
+
+  test('remote focusSession has a total time budget, tries only the primary chat title, and fails fast when snapshots time out', async () => {
+    const calls: string[][] = []
+    const slowComputer = async (args: string[]): Promise<{ ok: boolean; result?: unknown; error?: string }> => {
+      calls.push(args)
+      if (args[0] === 'computer' && args[1] === 'list-apps') {
+        return { ok: true, result: { apps: [{ name: 'Orca', bundleId: 'Orca', isRunning: true }] } }
+      }
+      if (args[0] === 'computer' && args[1] === 'get-app-state') {
+        // Simulate a hung accessibility snapshot that ignores its CLI timeout.
+        return new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: 'Computer use timed out' }), 4000))
+      }
+      if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
+        return { ok: true, result: { focused: false } }
+      }
+      return { ok: true, result: { workspaces: [] } }
+    }
+    const opened: string[] = []
+    const adapter = createOrcaCliAdapter({
+      log: () => {},
+      runJson: slowComputer,
+      host: {
+        listWorkspaces: async () => [
+          {
+            id: 'folder:remote-folder',
+            kind: 'folder',
+            name: 'demo-bot',
+            project: null,
+            path: '/Users/demo/.orca/bots/demo-bot'
+          }
+        ],
+        openWorkspace: async (workspaceId) => {
+          opened.push(workspaceId)
+        }
+      },
+      focusBudgetMs: 900,
+      tabFocusBudgetMs: 500
+    })
+    const remoteSession: LiveSession = session({
+      id: 'env:studio-mac/11111111-1111-4111-8111-111111111111',
+      kind: 'chat',
+      title: 'demo-bot',
+      workspace: 'demo-bot',
+      worktreeId: 'folder:remote-folder',
+      botName: 'demo-bot',
+      host: 'studio-mac',
+      chatTitle: '调研短信/来电转发飞书方案'
+    })
+    const started = Date.now()
+    const res = await adapter.focusSession(remoteSession)
+    const elapsed = Date.now() - started
+    assert.equal(res.ok, true)
+    assert.match(res.message || '', /超时/)
+    assert.equal(opened.length, 1)
+    assert.ok(elapsed < 1500, `focusSession should honor its ~900ms budget, took ${elapsed}ms`)
+    // Only the primary real chat title is tried; `demo-bot` / activity / workspace fallbacks are not looped.
+    const snapshots = calls.filter((a) => a[0] === 'computer' && a[1] === 'get-app-state')
+    assert.equal(snapshots.length, 1)
+    assert.ok(snapshots[0].some((arg) => arg.includes('调研短信/来电转发飞书方案')))
+    assert.equal(calls.some((a) => a[0] === 'computer' && a[1] === 'click'), false)
+  })
+
+  test('tryClickNativeChat fails fast on a failed snapshot and caches computer list-apps failures', async () => {
+    const calls: string[][] = []
+    let listAppsCalls = 0
+    const adapter = createOrcaCliAdapter({
+      log: () => {},
+      tabFocusBudgetMs: 2000,
+      runJson: async (args) => {
+        calls.push(args)
+        if (args[0] === 'computer' && args[1] === 'list-apps') {
+          listAppsCalls += 1
+          return { ok: false, error: 'list-apps failed' }
+        }
+        if (args[0] === 'computer' && args[1] === 'get-app-state') {
+          return {
+            ok: false,
+            error: 'Command failed: orca computer get-app-state --app Orca --query=demo'
+          }
+        }
+        return { ok: true, result: null }
+      }
+    })
+    const first = await adapter.focusNativeChatTab('一个很长很长的对话标签标题')
+    assert.equal(first.ok, false)
+    // Failed snapshot ends the attempt: no per-prefix query retries.
+    assert.equal(calls.filter((a) => a[1] === 'get-app-state' && a[0] === 'computer').length, 1)
+    assert.equal(calls.some((a) => a[1] === 'click'), false)
+    assert.equal(listAppsCalls, 1)
+    // Second call reuses the cached list-apps failure instead of waiting another 2.5s.
+    await adapter.focusNativeChatTab('另一个对话标题')
+    assert.equal(listAppsCalls, 1)
+    assert.equal(calls.filter((a) => a[1] === 'get-app-state' && a[0] === 'computer').length, 2)
+  })
+
+  test('tryClickNativeChat stops at its deadline even if the CLI runner hangs and reports timedOut', async () => {
+    const adapter = createOrcaCliAdapter({
+      log: () => {},
+      tabFocusBudgetMs: 300,
+      runJson: async (args) => {
+        if (args[0] === 'computer' && args[1] === 'list-apps') {
+          return { ok: true, result: { apps: [{ name: 'Orca', bundleId: 'Orca', isRunning: true }] } }
+        }
+        return new Promise((resolve) => setTimeout(() => resolve({ ok: true, result: {} }), 2000))
+      }
+    })
+    const started = Date.now()
+    const res = await adapter.focusNativeChatTab('挂起的标签')
+    const elapsed = Date.now() - started
+    assert.equal(res.ok, false)
+    assert.equal(res.timedOut, true)
+    assert.ok(elapsed < 900, `tab focus should time out near 300ms, took ${elapsed}ms`)
+  })
+
+  test('tryClickNativeChat uses the fast UIA path first and skips slow computer snapshots on success', async () => {
+    const calls: string[][] = []
+    const uiaCalls: { title: string; timeoutMs: number }[] = []
+    const adapter = createOrcaCliAdapter({
+      log: () => {},
+      tabFocusBudgetMs: 6000,
+      runJson: async (args) => {
+        calls.push(args)
+        return { ok: false, error: 'snapshot should not be called' }
+      },
+      runUiaFocus: async (title, timeoutMs) => {
+        uiaCalls.push({ title, timeoutMs })
+        return { ok: true, via: 'tab' }
+      }
+    })
+    const res = await adapter.focusNativeChatTab('测试会话', { initialDelayMs: 0 })
+    assert.equal(res.ok, true)
+    assert.equal(res.via, 'tab')
+    assert.equal(uiaCalls.length, 1)
+    assert.equal(uiaCalls[0].title, '测试会话')
+    assert.ok(uiaCalls[0].timeoutMs > 3000)
+    assert.equal(calls.length, 0, 'no orca computer snapshot/click should run after UIA succeeded')
+  })
+
+  test('tryClickNativeChat reports already-active chat without invoking computer snapshots', async () => {
+    const calls: string[][] = []
+    const adapter = createOrcaCliAdapter({
+      log: () => {},
+      tabFocusBudgetMs: 4000,
+      runJson: async (args) => {
+        calls.push(args)
+        return { ok: false, error: 'unexpected' }
+      },
+      runUiaFocus: async () => ({ ok: true, via: 'tab', alreadyActive: true, elapsedMs: 300 })
+    })
+    const res = await adapter.focusNativeChatTab('主聊天')
+    assert.equal(res.ok, true)
+    assert.equal(res.via, 'tab')
+    assert.equal(calls.length, 0)
+  })
+
+  test('tryClickNativeChat falls back to the computer snapshot when UIA finds no element, but not when it times out', async () => {
+    const calls: string[][] = []
+    const adapter = createOrcaCliAdapter({
+      log: () => {},
+      tabFocusBudgetMs: 5000,
+      runJson: async (args) => {
+        calls.push(args)
+        if (args[0] === 'computer' && args[1] === 'list-apps') {
+          return { ok: true, result: { apps: [{ name: 'Orca', bundleId: 'Orca', isRunning: true }] } }
+        }
+        if (args[0] === 'computer' && args[1] === 'get-app-state') {
+          return {
+            ok: true,
+            result: { snapshot: { treeText: '10 sortable 测试会话, 支线聊天：与此 bot 讨论另一个话题' } }
+          }
+        }
+        if (args[0] === 'computer' && args[1] === 'click') return { ok: true, result: {} }
+        return { ok: true, result: null }
+      },
+      runUiaFocus: async () => ({ ok: false, error: 'chat_element_not_found', elapsedMs: 400 })
+    })
+    const res = await adapter.focusNativeChatTab('测试会话')
+    assert.equal(res.ok, true)
+    assert.equal(res.via, 'tab')
+    assert.equal(calls.filter((a) => a[1] === 'get-app-state').length, 1)
+    assert.equal(calls.filter((a) => a[1] === 'click').length, 1)
+
+    // A UIA timeout leaves no budget for a 4-20s snapshot: fail fast with timedOut.
+    const timedOutCalls: string[][] = []
+    const timedAdapter = createOrcaCliAdapter({
+      log: () => {},
+      tabFocusBudgetMs: 800,
+      runJson: async (args) => {
+        timedOutCalls.push(args)
+        return { ok: true, result: null }
+      },
+      runUiaFocus: async () => ({ ok: false, error: 'uia_timeout:700ms', elapsedMs: 700 })
+    })
+    const timed = await timedAdapter.focusNativeChatTab('慢会话')
+    assert.equal(timed.ok, false)
+    assert.equal(timed.timedOut, true)
+    assert.equal(timedOutCalls.length, 0)
+  })
+
+  test('remote focusSession uses UIA after workspace.open and succeeds without computer snapshots', async () => {
+    const calls: string[][] = []
+    const uiaCalls: string[] = []
+    const adapter = createOrcaCliAdapter({
+      log: () => {},
+      runJson: async (args) => {
+        calls.push(args)
+        if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
+          return { ok: true, result: { focused: false } }
+        }
+        return { ok: true, result: { workspaces: [] } }
+      },
+      host: {
+        listWorkspaces: async () => [
+          {
+            id: 'folder:remote-folder',
+            kind: 'folder',
+            name: 'demo-bot',
+            project: null,
+            path: '/Users/demo/.orca/bots/demo-bot'
+          }
+        ],
+        openWorkspace: async () => {}
+      },
+      runUiaFocus: async (title) => {
+        uiaCalls.push(title)
+        return { ok: true, via: 'sidebar', elapsedMs: 2900 }
+      },
+      focusBudgetMs: 9000,
+      tabFocusBudgetMs: 6000
+    })
+    const remoteSession: LiveSession = session({
+      id: 'env:studio-mac/11111111-1111-4111-8111-111111111111',
+      kind: 'chat',
+      title: 'demo-bot',
+      workspace: 'demo-bot',
+      worktreeId: 'folder:remote-folder',
+      botName: 'demo-bot',
+      host: 'studio-mac',
+      chatTitle: '调研短信/来电转发飞书方案'
+    })
+    const started = Date.now()
+    const res = await adapter.focusSession(remoteSession)
+    const elapsed = Date.now() - started
+    assert.equal(res.ok, true)
+    assert.match(res.message || '', /调研短信\/来电转发飞书方案/)
+    assert.deepEqual(uiaCalls, ['调研短信/来电转发飞书方案'])
+    assert.equal(calls.some((a) => a[0] === 'computer'), false, 'fast UIA path should not call slow orca computer snapshots')
+    assert.ok(elapsed < 3000, `UIA path should complete quickly, took ${elapsed}ms`)
   })
 })

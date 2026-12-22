@@ -8,10 +8,18 @@ import type {
   ActionResult,
   BoardSettingsView,
   BoardSnapshot,
+  FocusNotice,
   LiveSession,
   WorkspaceScopeSetting
 } from './protocol'
-import { createOrcaCliAdapter, type OrcaCliAdapter } from './orcaCli'
+import {
+  buildChatFocusCandidates,
+  createOrcaCliAdapter,
+  pickWorkspaceIdForSession,
+  sessionDisplayTitle,
+  type OrcaCliAdapter,
+  type OrcaCliHostBridge
+} from './orcaCli'
 import {
   buildCards,
   isWorkspaceHidden,
@@ -27,13 +35,58 @@ import {
 const STORE_KEY = 'review-store-v1'
 const POLL_INTERVAL_MS = 15_000
 const DEBOUNCE_MS = 400
+/** Hard ceiling for one foreground `card.open` action; remote focus continues in the background. */
+export const CARD_OPEN_TIMEOUT_MS = 16_000
+/** Hard ceiling for a background remote-focus run; generous enough for slow snapshots and clicks. */
+export const BACKGROUND_FOCUS_TIMEOUT_MS = 65_000
+let cardOpenTimeoutOverride: number | null = null
+let backgroundFocusTimeoutOverride: number | null = null
+
+/** Test hook: shorten the card.open deadline so timeout behavior is testable without waiting 16s. */
+export function __setCardOpenTimeoutForTests(ms: number | null): void {
+  cardOpenTimeoutOverride = ms
+}
+
+/** Test hook: shorten the background remote-focus deadline so fallback notices are testable. */
+export function __setBackgroundFocusTimeoutForTests(ms: number | null): void {
+  backgroundFocusTimeoutOverride = ms
+}
+
+function cardOpenTimeoutMs(): number {
+  return Math.max(10, cardOpenTimeoutOverride ?? CARD_OPEN_TIMEOUT_MS)
+}
+
+function backgroundFocusTimeoutMs(): number {
+  return Math.max(10, backgroundFocusTimeoutOverride ?? BACKGROUND_FOCUS_TIMEOUT_MS)
+}
+
+/** Resolves with `fn()` or with `fallback()` if it takes longer than `ms`; errors from `fn()` still reject. */
+async function withDeadline<T>(fn: () => Promise<T>, ms: number, fallback: () => T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    return await Promise.race([
+      fn(),
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback()), Math.max(1, ms))
+      })
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
 
 let injectedAdapter: OrcaCliAdapter | null = null
 let activeStop: (() => void) | null = null
+let waitActiveBackgroundFocus: (() => Promise<void>) | null = null
 
 /** Test/check hook: inject a mock Orca CLI adapter so tests and `plugin check` never spawn real CLI processes. */
 export function __setCliAdapterForTests(adapter: OrcaCliAdapter | null): void {
   injectedAdapter = adapter
+}
+
+/** Test hook: resolves once the worker's latest background remote-focus run has settled. */
+export function __waitForBackgroundFocusForTests(): Promise<void> {
+  return waitActiveBackgroundFocus ? waitActiveBackgroundFocus() : Promise.resolve()
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -41,8 +94,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   activeStop?.()
   activeStop = null
 
-  const cli = injectedAdapter ?? createOrcaCliAdapter()
   const isTestAdapter = injectedAdapter !== null
+  const hostBridge: OrcaCliHostBridge = {
+    async listWorkspaces() {
+      const listed = await orca.host.call('workspace.list')
+      return listed?.workspaces ?? []
+    },
+    async openWorkspace(workspaceId: string) {
+      await orca.host.call('workspace.open', { workspaceId })
+    }
+  }
+  const cli =
+    injectedAdapter ??
+    createOrcaCliAdapter({ log: (message) => orca.log(message), host: hostBridge })
 
   let liveSessions: LiveSession[] = []
   let focusedWorkspace: string | null = null
@@ -135,7 +199,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  async function buildSnapshot(store: PersistedReviewStore): Promise<BoardSnapshot> {
+  async function buildSnapshot(store: PersistedReviewStore, focusNotice?: FocusNotice): Promise<BoardSnapshot> {
     const fullSettings = await readSettings()
     const { cards, workspaces, counts } = buildCards(store, liveSessions, fullSettings.hiddenWorkspaces)
     return {
@@ -151,7 +215,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       },
       counts,
       refreshedAt,
-      error: lastError
+      error: lastError,
+      ...(focusNotice ? { focusNotice } : {})
     }
   }
 
@@ -286,17 +351,82 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   // Keep `card.open` outside `serial()` so slow UI tab focus never blocks complete/reply/refresh actions.
-  orca.panels.handle('card.open', async ({ id }): Promise<ActionResult> => {
+  orca.panels.handle('card.open', async (input): Promise<ActionResult> => {
     if (refreshedAt === 0) await serial(() => refreshInternal(false))
-    const session = liveSessions.find((s) => s.id === id)
+    const session = liveSessions.find((s) => s.id === input.id)
     if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+    // Remote paired-environment sessions can take 10-40s to focus (accessibility snapshot + click),
+    // so return immediately and let the focus run in the background; the outcome is logged and pushed
+    // once via `board.changed` (focusNotice) instead of blocking the panel.
+    if (session.host) {
+      startBackgroundFocus(session)
+      return { ok: true, message: `正在切换 ${session.host} 的会话「${sessionDisplayTitle(session)}」…` }
+    }
+    const fallback = (): ActionResult => {
+      const title = sessionDisplayTitle(session)
+      return { ok: true, message: `已打开工作区「${session.workspace}」，但切换标签耗时较长，请手动点击「${title}」` }
+    }
+    return withDeadline(() => openCard(session), cardOpenTimeoutMs(), fallback)
+  })
+
+  // Only the newest background focus run may report; a newer click cancels the old notice/logging.
+  let focusRunSeq = 0
+  let activeFocusPromise: Promise<void> = Promise.resolve()
+
+  function startBackgroundFocus(session: LiveSession): void {
+    const runSeq = ++focusRunSeq
+    const env = session.host || ''
+    const title = sessionDisplayTitle(session)
+    orca.log(`remote focus scheduled (${env}/${title})`)
+    const run = (async () => {
+      const started = Date.now()
+      let notice: FocusNotice
+      try {
+        const res = await withDeadline(
+          () => cli.focusSession(session),
+          backgroundFocusTimeoutMs(),
+          () => ({ ok: true, message: `已打开 ${env} 的工作区「${session.workspace}」，但切换会话标签超时，请手动点击「${title}」标签` })
+        )
+        const elapsed = Date.now() - started
+        if (runSeq !== focusRunSeq) return
+        if (res.ok) {
+          const text = res.message || `已切到 ${env} 的会话「${title}」`
+          orca.log(`remote focus done (${env}/${title}) (${elapsed}ms): ${text}`)
+          notice = { at: Date.now(), tone: /超时|手动点击/.test(text) ? 'warning' : 'success', text }
+        } else {
+          const text = res.message || `切换 ${env} 的会话失败`
+          orca.log(`remote focus failed (${env}/${title}) (${elapsed}ms): ${text}`)
+          notice = { at: Date.now(), tone: 'warning', text }
+        }
+      } catch (err) {
+        if (runSeq !== focusRunSeq) return
+        const text = `切换 ${env} 的会话失败：${(err as Error).message}`
+        orca.log(`remote focus error (${env}/${title}): ${(err as Error).message}`)
+        notice = { at: Date.now(), tone: 'warning', text }
+      }
+      try {
+        const snapshot = await buildSnapshot(await loadStore(), notice)
+        orca.panels.post('board.changed', snapshot)
+      } catch (err) {
+        orca.log(`remote focus notice post failed: ${(err as Error).message}`)
+      }
+    })()
+    activeFocusPromise = run
+    waitActiveBackgroundFocus = () => activeFocusPromise
+  }
+
+  async function openCard(session: LiveSession): Promise<ActionResult> {
     // Never auto-complete on open: card stays in Review until user replies or confirms done.
     if (session.botName) {
-      const botFocused = await cli.focusBotChat(session.botName, session.id)
-      if (botFocused.ok) {
+      const botFocused = await cli.focusBotChat(session.botName, session.id, session.host)
+      if (botFocused.ok && botFocused.focused !== false) {
         return { ok: true }
       }
-      orca.log(`focusBotChat fallback (${session.botName}/${session.id}): ${botFocused.error || 'failed'}`)
+      orca.log(
+        `focusBotChat fallback (${session.botName}/${session.id}): ${
+          botFocused.ok ? 'opened but not focused' : botFocused.error || 'failed'
+        }`
+      )
     }
     if (session.kind === 'terminal') {
       const focused = await cli.focusSession(session)
@@ -304,15 +434,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     let openedWorkspace = false
     try {
-      const listed = await orca.host.call('workspace.list')
-      const target =
-        listed.workspaces.find((w) => w.id === session.worktreeId || w.id === `folder:${session.worktreeId}`) ??
-        listed.workspaces.find(
-          (w) => w.name === session.workspace && Boolean(session.repo) && w.project === session.repo
-        ) ??
-        listed.workspaces.find((w) => w.name === session.workspace)
-      if (target) {
-        await orca.host.call('workspace.open', { workspaceId: target.id })
+      const targetId = pickWorkspaceIdForSession(session, await hostBridge.listWorkspaces())
+      if (targetId) {
+        await hostBridge.openWorkspace(targetId)
         openedWorkspace = true
       }
     } catch (err) {
@@ -320,31 +444,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     if (session.kind === 'chat') {
-      const candidateTitles = [session.title, session.activityTitle].filter(
-        (t, i, arr): t is string => Boolean(t && t.trim()) && arr.indexOf(t) === i
-      )
-      for (let i = 0; i < candidateTitles.length; i += 1) {
-        const candidate = candidateTitles[i]
-        // Give Orca's renderer a brief settle delay after switching workspaces so the new tab bar mounts before snapshot.
-        const tabFocus = await cli.focusNativeChatTab(
-          candidate,
-          openedWorkspace && i === 0 ? { initialDelayMs: 180 } : undefined
+      const candidateTitles = buildChatFocusCandidates(session)
+      // Only try the single most likely tab (real chat title, or 主聊天 for Home); fail fast within the
+      // card.open deadline instead of looping over every fallback title.
+      const candidate = candidateTitles[0]
+      if (candidate) {
+        const tabFocus = await withDeadline(
+          () =>
+            cli.focusNativeChatTab(candidate, {
+              ...(openedWorkspace ? { initialDelayMs: 180 } : {})
+            }),
+          8500,
+          () => ({ ok: false, timedOut: true, error: '切换会话标签超时' })
         )
         if (tabFocus.ok) {
           return { ok: true }
         }
-        orca.log(`focusNativeChatTab fallback (${candidate}): ${tabFocus.error || 'not found'}`)
+        orca.log(`focusNativeChatTab failed (${candidate}): ${tabFocus.error || 'not found'}`)
       }
     }
 
     if (openedWorkspace) {
       return {
         ok: true,
-        message: `已切到工作区「${session.workspace}」，点击「${session.title}」即可继续`
+        message: `已切到工作区「${session.workspace}」，点击「${sessionDisplayTitle(session)}」即可继续`
       }
     }
     return cli.focusSession(session)
-  })
+  }
 
   orca.panels.handle('card.reply', ({ id, text }): Promise<ActionResult> =>
     serial(async () => {
@@ -412,6 +539,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   activeStop = () => {
     disposed = true
+    focusRunSeq += 1
     if (debounceTimer) clearTimeout(debounceTimer)
     if (pollTimer) clearInterval(pollTimer)
     subAgent.dispose()

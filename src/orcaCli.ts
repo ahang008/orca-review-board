@@ -5,24 +5,135 @@ import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import type { LiveSession, RawAgentState } from './protocol'
+import { runWindowsUiaFocus, type UiaFocusResult, type UiaFocusRunner } from './uiaFocus'
 
 export interface FocusNativeChatOptions {
   initialDelayMs?: number
+  /** Total time budget for this tab click attempt (milliseconds). Defaults to TAB_FOCUS_BUDGET_MS (or the adapter's `tabFocusBudgetMs`). */
+  timeoutMs?: number
+}
+
+export interface FocusBotChatOptions {
+  timeoutMs?: number
+}
+
+export interface FocusNativeChatResult {
+  ok: boolean
+  via?: 'tab' | 'sidebar'
+  error?: string
+  timedOut?: boolean
+}
+
+export type OrcaJsonResult = { ok: boolean; result?: unknown; error?: string }
+export type OrcaJsonRunner = (args: string[], timeoutMs?: number, cwd?: string) => Promise<OrcaJsonResult>
+
+export interface OrcaCliAdapterOptions {
+  /** Optional diagnostics sink (e.g. plugin worker logs); remote failures are logged here instead of surfacing as board errors. */
+  log?: (message: string) => void
+  /** Optional bridge to the local Orca window's plugin host API (workspace.list / workspace.open). */
+  host?: OrcaCliHostBridge
+  /** Injectable CLI runner for tests; defaults to spawning the Orca CLI. */
+  runJson?: OrcaJsonRunner
+  /** Maximum total time for one `focusSession` call in ms (default FOCUS_SESSION_BUDGET_MS). */
+  focusBudgetMs?: number
+  /** Maximum time for one native tab click attempt in ms (default TAB_FOCUS_BUDGET_MS). */
+  tabFocusBudgetMs?: number
+  /** Injectable fast UIA focus runner for tests; defaults to the Windows PowerShell UIA script. */
+  runUiaFocus?: UiaFocusRunner
+}
+
+export interface HostWorkspaceRow {
+  id: string
+  kind?: string
+  name: string
+  project?: string | null
+  path?: string
+  hostId?: string | null
+}
+
+/** Thin wrapper around `orca.host.call('workspace.list' | 'workspace.open')` injected by the worker. */
+export interface OrcaCliHostBridge {
+  listWorkspaces(): Promise<HostWorkspaceRow[]>
+  openWorkspace(workspaceId: string): Promise<void>
 }
 
 export interface OrcaCliAdapter {
   listSessions(): Promise<LiveSession[]>
   focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
-  focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }>
+  focusBotChat(
+    botName: string,
+    sessionId: string,
+    environment?: string,
+    options?: FocusBotChatOptions
+  ): Promise<{ ok: boolean; focused?: boolean; error?: string }>
   focusNativeChatTab(
     title: string,
     options?: FocusNativeChatOptions
-  ): Promise<{ ok: boolean; via?: 'tab' | 'sidebar'; error?: string }>
+  ): Promise<FocusNativeChatResult>
   sendReply(session: LiveSession, text: string): Promise<{ ok: boolean; message?: string }>
   readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }>
 }
 
 const ORCA_BUNDLE_ID = 'com.stablyai.orca'
+/** Total budget for one "去查看" (focusSession) call; remote focus runs in the background so this can be generous. */
+export const FOCUS_SESSION_BUDGET_MS = 60000
+/** Default budget for one native tab focus attempt. */
+export const TAB_FOCUS_BUDGET_MS = 50000
+/** Minimum time kept aside from the snapshot for the actual click; scaled up on large budgets. */
+const TAB_CLICK_MIN_RESERVE_MS = 1000
+/** Upper bounds for individual `orca computer` calls inside a tab click attempt. */
+const COMPUTER_LIST_APPS_TIMEOUT_MS = 2500
+const COMPUTER_SNAPSHOT_TIMEOUT_MS = 15000
+const COMPUTER_CLICK_TIMEOUT_MS = 45000
+
+/** Picks the Orca desktop app selector `orca computer ... --app` expects on this platform. */
+export function pickOrcaComputerApp(
+  apps: { name?: string; bundleId?: string; isRunning?: boolean }[],
+  platform: string = process.platform
+): string {
+  if (platform === 'darwin') return ORCA_BUNDLE_ID
+  const running = apps.filter((app) => app.isRunning !== false)
+  const exact =
+    running.find((app) => /^orca$/i.test((app.bundleId || '').trim())) ??
+    running.find((app) => /^orca$/i.test((app.name || '').trim()))
+  const fuzzy =
+    exact ??
+    running.find((app) => /orca/i.test(app.name || '') || /orca/i.test(app.bundleId || ''))
+  return ((fuzzy?.bundleId || fuzzy?.name || '').trim()) || 'Orca'
+}
+
+/**
+ * Chooses the `workspace.list` id to hand to `workspace.open` for a live session.
+ * Prefers an exact worktree/folder id, then project+name, then workspace name; bot home folders
+ * (including paired bots whose folder is not in this window's workspace.list) can be opened by `folder:<id>`.
+ */
+export function pickWorkspaceIdForSession(
+  session: Pick<LiveSession, 'worktreeId' | 'workspace' | 'repo'>,
+  workspaces: HostWorkspaceRow[]
+): string | null {
+  const wt = (session.worktreeId || '').trim()
+  const rows = workspaces.filter((w): w is HostWorkspaceRow => Boolean(w && w.id))
+  if (wt) {
+    const candidates = [wt]
+    if (wt.startsWith('folder:')) {
+      candidates.push(`folder:${wt.slice('folder:'.length)}`)
+    } else if (!wt.includes('::')) {
+      candidates.push(`folder:${wt}`)
+    }
+    for (const id of candidates) {
+      const hit = rows.find((w) => w.id === id)
+      if (hit) return hit.id
+    }
+  }
+  const byProject = rows.find(
+    (w) => w.name === session.workspace && Boolean(session.repo) && w.project === session.repo
+  )
+  if (byProject) return byProject.id
+  const byName = rows.find((w) => w.name === session.workspace)
+  if (byName) return byName.id
+  if (wt.startsWith('folder:')) return wt
+  return null
+}
 
 function resolveOrcaExecutable(): string {
   const fromEnv = process.env.ORCA_CLI_COMMAND
@@ -57,7 +168,7 @@ function runOrcaJson(
   args: string[],
   timeoutMs = 15000,
   cwd?: string
-): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+): Promise<OrcaJsonResult> {
   const exe = resolveOrcaExecutable()
   return new Promise((resolve) => {
     execFile(
@@ -81,13 +192,74 @@ function runOrcaJson(
           }
         }
         if (err) {
-          resolve({ ok: false, error: stderr.trim() || err.message || '无法连接 Orca 运行时' })
+          const e = err as Error & { killed?: boolean; signal?: string | null; code?: string | number | null }
+          const raw = stderr.trim() || e.message || '无法连接 Orca 运行时'
+          const firstLine = raw.split(/\r?\n/).find((line) => line.trim())?.trim() || 'Orca 命令执行失败'
+          const timedOut =
+            e.killed === true ||
+            e.signal === 'SIGTERM' ||
+            e.code === 'ETIMEDOUT' ||
+            /timed?\s*out/i.test(raw)
+          resolve({
+            ok: false,
+            error: timedOut
+              ? `Orca 命令超时（${timeoutMs}ms）：${args.slice(0, 3).join(' ')}`
+              : firstLine.slice(0, 240)
+          })
           return
         }
         resolve({ ok: true, result: null })
       }
     )
   })
+}
+
+/** Detects a CLI call that ran out of time (our timeout message or execFile timeout signals). */
+export function isOrcaTimeoutError(error: string | null | undefined): boolean {
+  return Boolean(error && /(?:命令超时|timed?\s*out|ETIMEDOUT|SIGTERM)/i.test(error))
+}
+
+export const TIMEOUT = Symbol('timeout')
+
+/** Resolves with `TIMEOUT` when `work` takes longer than `ms`; errors from `work` still reject. */
+export function raceWithTimeout<T>(work: Promise<T>, ms: number): Promise<T | typeof TIMEOUT> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      resolve(TIMEOUT)
+    }, Math.max(0, ms))
+    work.then(
+      (value) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (err) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        reject(err)
+      }
+    )
+  })
+}
+
+type FocusDeadline = {
+  expiresAt: number
+  remaining(): number
+  expired(): boolean
+}
+
+function makeFocusDeadline(totalMs: number): FocusDeadline {
+  const expiresAt = Date.now() + Math.max(0, totalMs)
+  return {
+    expiresAt,
+    remaining: () => Math.max(0, expiresAt - Date.now()),
+    expired: () => Date.now() >= expiresAt
+  }
 }
 
 function normalizeState(raw: unknown): RawAgentState {
@@ -97,14 +269,30 @@ function normalizeState(raw: unknown): RawAgentState {
 
 export function bareSessionId(id: string | null | undefined): string {
   return (id || '')
+    .replace(/^env:[^/]+\//i, '')
     .replace(/^chat:/i, '')
     .replace(/^orca_session_id:/i, '')
     .trim()
     .toLowerCase()
 }
 
+/** Composes a storage/UI-stable session id: local sessions keep their raw session id, remote sessions use `env:<name>/<id>`. */
+export function scopedSessionId(id: string, environment?: string | null): string {
+  const env = (environment || '').trim()
+  if (!env || env.toLowerCase() === 'local') return id
+  return `env:${env}/${id}`
+}
+
+/** Splits a composite `env:<name>/<id>` session id back into its remote environment name and raw session id. */
+export function parseScopedSessionId(id: string): { environment?: string; rawId: string } {
+  const m = (id || '').match(/^env:([^/]+)\/(.+)$/)
+  if (!m) return { rawId: id }
+  return { environment: m[1], rawId: m[2] }
+}
+
 export function formatSessionRef(sessionId: string): string {
-  const bare = sessionId.replace(/^chat:/i, '').replace(/^orca_session_id:/i, '').trim()
+  const { rawId } = parseScopedSessionId(sessionId)
+  const bare = rawId.replace(/^chat:/i, '').replace(/^orca_session_id:/i, '').trim()
   return `orca_session_id:${bare}`
 }
 
@@ -147,6 +335,8 @@ export function findChatElementsInTree(
   const closePattern = new RegExp(`(?:关闭选项卡|Close tab)\\s+${escaped}\\s*$`, 'i')
   const tabPrefixPattern = new RegExp(`(?:^|\\s)${escaped}\\s+(?:关闭选项卡|Close tab)(?:\\s|$)`, 'i')
   const homeTabPattern = new RegExp(`(?:^|\\s)${escaped},\\s*(?:主聊天|Home Chat)`, 'i')
+  // Bot side chats render as `<title>, 支线聊天：与此 bot 讨论另一个话题` instead of `关闭选项卡`.
+  const botTabSummaryPattern = new RegExp(`(?:^|\\s)${escaped},\\s*(?:支线聊天|Side chat)`, 'i')
   const sidebarPattern = new RegExp(`(?:^|\\s|Text:\\s*)${escaped}\\s+-\\s+`)
   const sidebarBarePattern = new RegExp(`(?:^|\\s|Text:\\s*)${escaped}(?:\\s|$|,)`)
 
@@ -181,11 +371,16 @@ export function findChatElementsInTree(
     if (tabMatch) {
       const idx = Number(tabMatch[1])
       const label = tabMatch[2]
-      if (closePattern.test(label) || tabPrefixPattern.test(label) || homeTabPattern.test(label)) {
+      if (
+        closePattern.test(label) ||
+        tabPrefixPattern.test(label) ||
+        homeTabPattern.test(label) ||
+        botTabSummaryPattern.test(label)
+      ) {
         exactTabs.push(idx)
         continue
       }
-      const isTabChrome = /(关闭选项卡|Close tab|主聊天|Home Chat)/i.test(label)
+      const isTabChrome = /(关闭选项卡|Close tab|主聊天|Home Chat|支线聊天|Side chat)/i.test(label)
       if (label.includes(cleanTitle) && isTabChrome) {
         fallbackTabs.push(idx)
       } else if (shortPrefix12 && label.includes(shortPrefix12) && isTabChrome) {
@@ -266,6 +461,9 @@ type RawAgentRow = {
   title?: string | null
   lastAssistantMessage?: string | null
   updatedAt?: number | null
+  /** Present when the Orca runtime reports which host owns this session row. */
+  hostId?: string | null
+  environment?: { id?: string | null; name?: string | null } | null
 }
 
 type RawTerminalRow = {
@@ -291,6 +489,7 @@ type RawPsAgent = {
 }
 
 type RawPsWorktree = {
+  worktreeId?: string | null
   repo?: string | null
   bot?: string | null
   displayName?: string | null
@@ -448,6 +647,111 @@ function isChildActive(child: RawPsChild): boolean {
 const DELEGATION_REQUEST_TYPES = new Set(['question', 'handoff', 'directive', 'dispatch'])
 const AGENT_REPLY_TYPES = new Set(['status', 'worker_done', 'answer', 'merge_ready'])
 const UNREAD_DELEGATION_WINDOW_MS = 2 * 60 * 1000
+
+/** Wraps a CLI command name list with `--environment <name>` for a paired remote Orca server. */
+export function withEnvironment(args: string[], environment?: string | null): string[] {
+  const env = (environment || '').trim()
+  if (!env) return args
+  return [...args, '--environment', env]
+}
+
+/** Valid remote environment names from `orca environment list --json` (skips local and empty/invalid entries). */
+export function parseRemoteEnvironmentNames(raw: unknown): string[] {
+  const list = (raw as { environments?: { name?: string | null }[] } | null)?.environments ?? []
+  const names: string[] = []
+  for (const env of list) {
+    const name = (env?.name || '').trim()
+    if (!name || name.toLowerCase() === 'local') continue
+    if (names.includes(name)) continue
+    names.push(name)
+  }
+  return names
+}
+
+export type RawBotChatRow = {
+  id?: string | null
+  title?: string | null
+  home?: boolean
+  closed?: boolean
+}
+
+/**
+ * Maps `orca bot chats` rows (keyed by their chat/session id) to scoped session ids:
+ * remote rows become `env:<environment>/<id>` while local rows keep their bare id.
+ */
+export function buildBotChatTitleMap(
+  chats: readonly RawBotChatRow[],
+  environment?: string | null
+): Map<string, string> {
+  const titles = new Map<string, string>()
+  for (const chat of chats ?? []) {
+    const rawId = bareSessionId(chat?.id)
+    const title = (chat?.title || '').trim()
+    if (!rawId || !title) continue
+    titles.set(scopedSessionId(rawId, environment), title)
+  }
+  return titles
+}
+
+/** Attaches real bot chat titles (`chatTitle`) to sessions, keeping the original `title` as fallback. */
+export function applyBotChatTitles(
+  sessions: readonly LiveSession[],
+  chats: readonly RawBotChatRow[],
+  environment?: string | null
+): LiveSession[] {
+  const titles = buildBotChatTitleMap(chats, environment)
+  if (titles.size === 0) return [...sessions]
+  return sessions.map((session) => {
+    const chatTitle = titles.get(session.id)
+    return chatTitle ? { ...session, chatTitle } : session
+  })
+}
+
+/** Real bot chat title usable as display label (Home is generic, so callers fall back to the bot/workspace name). */
+export function botChatLabel(chatTitle: string | null | undefined): string {
+  const clean = (chatTitle || '').trim()
+  if (!clean || /^home$/i.test(clean)) return ''
+  return clean
+}
+
+/** Human-readable session label: real chat title when known, else original title/workspace fallback. */
+export function sessionDisplayTitle(
+  session: Pick<LiveSession, 'chatTitle' | 'title' | 'workspace'>
+): string {
+  const chatTitle = botChatLabel(session.chatTitle)
+  if (chatTitle) return chatTitle
+  return (session.title || session.workspace || '未命名对话').trim()
+}
+
+/**
+ * Ordered, case-insensitively deduped tab-title candidates for "open session":
+ * real chat title first, then activity title, original title, bot name, and workspace fallback.
+ * Home chats are listed as `Home` in `orca bot chats` but their tab reads `主聊天` in the UI.
+ */
+export function buildChatFocusCandidates(
+  session: Pick<LiveSession, 'chatTitle' | 'activityTitle' | 'title' | 'botName' | 'workspace'>
+): string[] {
+  const out: string[] = []
+  const push = (value: string | undefined): void => {
+    const trimmed = (value || '').trim()
+    if (!trimmed) return
+    if (out.some((existing) => existing.toLowerCase() === trimmed.toLowerCase())) return
+    out.push(trimmed)
+  }
+  const chatTitle = (session.chatTitle || '').trim()
+  if (/^home$/i.test(chatTitle)) {
+    push('主聊天')
+    push('Home Chat')
+    push('Home')
+  } else {
+    push(chatTitle)
+  }
+  push(session.activityTitle)
+  push(session.title)
+  push(session.botName)
+  push(session.workspace)
+  return out
+}
 
 function isDynamicOrchestrationHandle(handle: string): boolean {
   const lower = handle.trim().toLowerCase()
@@ -1058,50 +1362,198 @@ export function applyWorktreeHierarchy(
   })
 }
 
+type RawBotListRow = {
+  name?: string | null
+  server?: { name?: string | null; on?: string | null } | null
+}
+
+/** Collects the bot names that may own sessions in an environment (local bot list, worktree ps, and sessions). */
+function collectBotNamesForEnv(
+  envName: string | undefined,
+  sessions: readonly LiveSession[],
+  meta: EnvMeta,
+  botList: readonly RawBotListRow[]
+): string[] {
+  const names: string[] = []
+  const push = (value: string | null | undefined): void => {
+    const name = (value || '').trim()
+    if (!name) return
+    if (names.some((existing) => existing.toLowerCase() === name.toLowerCase())) return
+    names.push(name)
+  }
+  for (const bot of botList) {
+    const serverName = (bot.server?.name || bot.server?.on || '').trim()
+    if (envName ? serverName === envName : !serverName) push(bot.name)
+  }
+  for (const w of meta.worktrees) {
+    const worktreeBot = (w.bot || '').trim() || (w.repo === 'Bots' ? (w.displayName || '').trim() : '')
+    push(worktreeBot)
+  }
+  for (const s of sessions) push(s.botName)
+  return names
+}
+
 const LAUNCH_PROBE_RECENT_WINDOW_MS = 15 * 60 * 1000
 const MAX_LAUNCH_PROBES_PER_POLL = 4
 
-export function createOrcaCliAdapter(): OrcaCliAdapter {
+export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAdapter {
   const launchPromptCache = new Map<string, { promptKey: string; parsed: ParsedDelegatedLaunchPrompt | null }>()
+  const runJson: OrcaJsonRunner = options?.runJson ?? ((args, timeoutMs, cwd) => runOrcaJson(args, timeoutMs, cwd))
+  const callJson: OrcaJsonRunner = (args, timeoutMs = 15000, cwd) => runJson(args, timeoutMs, cwd ?? tmpdir())
+  const focusBudgetMs = Math.max(50, options?.focusBudgetMs ?? FOCUS_SESSION_BUDGET_MS)
+  const tabFocusBudgetMs = Math.max(50, options?.tabFocusBudgetMs ?? TAB_FOCUS_BUDGET_MS)
+  // The PowerShell UIA path is Windows-only. When a test injects its own `runJson`, the real UIA
+  // runner is skipped unless `runUiaFocus` is also passed, so unit tests never touch the live window.
+  const runUiaFocus: UiaFocusRunner | null =
+    options?.runUiaFocus ?? (process.platform === 'win32' && !options?.runJson ? runWindowsUiaFocus : null)
+  const COMPUTER_APP_CACHE_TTL_MS = 5 * 60 * 1000
+  let cachedComputerApp: { value: string; expiresAt: number } | null = null
+  const log = (message: string): void => {
+    // Diagnostics only: never let logging failures disturb session listing.
+    try {
+      if (options?.log) {
+        options.log(message)
+      } else {
+        console.log(`[review-board] ${message}`)
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * Runs a CLI call with a hard ceiling even when the injected/underlying runner ignores its timeout:
+   * the "去查看" path must never hang for 30-60s on slow accessibility snapshots.
+   */
+  async function runJsonWithin(args: string[], timeoutMs: number, cwd?: string): Promise<OrcaJsonResult> {
+    const budget = Math.max(1, Math.floor(timeoutMs))
+    const raced = await raceWithTimeout(runJson(args, budget, cwd ?? tmpdir()), budget + 50)
+    if (raced === TIMEOUT) {
+      return { ok: false, error: `Orca 命令超时（${budget}ms）：${args.slice(0, 3).join(' ')}` }
+    }
+    return raced
+  }
+
+  async function resolveComputerApp(deadline?: FocusDeadline): Promise<string> {
+    if (cachedComputerApp && Date.now() < cachedComputerApp.expiresAt) return cachedComputerApp.value
+    const remaining = deadline ? deadline.remaining() : COMPUTER_LIST_APPS_TIMEOUT_MS
+    if (remaining <= 0) return cachedComputerApp?.value ?? pickOrcaComputerApp([], process.platform)
+    const res = await runJsonWithin(
+      ['computer', 'list-apps', '--json'],
+      Math.min(COMPUTER_LIST_APPS_TIMEOUT_MS, remaining)
+    )
+    const apps = res.ok
+      ? ((res.result as { apps?: { name?: string; bundleId?: string; isRunning?: boolean }[] } | null)?.apps ?? [])
+      : []
+    const picked = pickOrcaComputerApp(apps)
+    // Cache failures too (with the same fallback selector) so a slow/broken list-apps is not retried on every click.
+    cachedComputerApp = { value: picked, expiresAt: Date.now() + COMPUTER_APP_CACHE_TTL_MS }
+    if (!res.ok) log(`computer list-apps failed (${res.error || 'unknown error'}); using app selector ${picked}`)
+    return picked
+  }
+
+  /**
+   * Snapshot queries for a tab title: one exact/primary query first, plus at most one short prefix query
+   * for long titles (Orca ellipsizes crowded tabs). A failed/timed-out snapshot ends the attempt, so these
+   * only run when the first snapshot succeeded but matched no clickable element.
+   */
+  function focusQueriesFor(title: string): string[] {
+    if (title.length <= 14) return [title]
+    const primary = title.slice(0, 24)
+    const prefix = title.slice(0, 12)
+    return primary === prefix ? [primary] : [primary, prefix]
+  }
 
   async function tryClickNativeChat(
     title: string,
     options?: FocusNativeChatOptions
-  ): Promise<{ ok: boolean; via?: 'tab' | 'sidebar'; error?: string }> {
+  ): Promise<FocusNativeChatResult> {
     const clean = title.trim()
     if (!clean) return { ok: false, error: '对话标题为空' }
+    const budgetMs = Math.max(50, options?.timeoutMs ?? tabFocusBudgetMs)
+    const deadline = makeFocusDeadline(budgetMs)
+    const timeoutResult = (): FocusNativeChatResult => ({
+      ok: false,
+      timedOut: true,
+      error: `切换会话标签超时（${budgetMs}ms）`
+    })
 
-    const rawQueries =
-      clean.length > 14
-        ? [clean.slice(0, 24), clean.slice(0, 12), clean.slice(0, 8)]
-        : clean.length > 10
-          ? [clean, clean.slice(0, 8)]
-          : [clean, clean]
-    const queries = rawQueries.filter((q, idx) => q.length > 0 && (idx === 0 || q !== rawQueries[idx - 1]))
-    if (queries.length < 2) queries.push(clean)
-
-    const initialDelay = Math.max(0, options?.initialDelayMs ?? 0)
+    const initialDelay = Math.min(Math.max(0, options?.initialDelayMs ?? 0), deadline.remaining())
     if (initialDelay > 0) await sleep(initialDelay)
+    if (deadline.expired()) return timeoutResult()
 
+    // Fast path on Windows: talk to UI Automation directly (tree scan ~0.3s, tab invoke ~2-3s).
+    // `orca computer get-app-state` snapshots take 4-20s here, so they are only a fallback.
+    // Note: the fallback only makes sense when UIA quickly reported "no matching element" before the
+    // snapshot; a UIA timeout means the whole tab-attempt budget is spent.
+    if (runUiaFocus) {
+      const uiaBudget = Math.max(150, deadline.remaining() - 100)
+      let uia: UiaFocusResult | null = null
+      try {
+        const raced = await raceWithTimeout(runUiaFocus(clean, uiaBudget), uiaBudget + 400)
+        uia = raced === TIMEOUT ? { ok: false, error: `uia_timeout:${uiaBudget}ms`, elapsedMs: uiaBudget } : raced
+      } catch (err) {
+        uia = { ok: false, error: `uia_failed:${(err as Error).message}` }
+      }
+      if (uia?.ok) return { ok: true, via: uia.via ?? 'tab' }
+      const uiaError = uia?.error || 'uia_failed'
+      const uiaTimedOut = /uia_timeout|timed?\s*out/i.test(uiaError)
+      log(
+        `uia focus failed: ${uiaError} (${uia?.elapsedMs ?? uiaBudget}ms)${
+          uiaTimedOut ? '' : '; trying computer snapshot fallback'
+        }`
+      )
+      if (uiaTimedOut) {
+        return { ok: false, timedOut: true, error: `切换会话标签超时（${budgetMs}ms）` }
+      }
+      if (deadline.expired() || deadline.remaining() < 800) {
+        return { ok: false, error: uiaError }
+      }
+    }
+
+    const computerApp = await resolveComputerApp(deadline)
+    if (deadline.expired()) return timeoutResult()
+
+    const queries = focusQueriesFor(clean)
     let lastClickError: string | undefined
     for (let attempt = 0; attempt < queries.length; attempt += 1) {
-      if (attempt > 0) await sleep(attempt === 1 ? 240 : 320)
+      if (attempt > 0) {
+        const wait = attempt === 1 ? 240 : 320
+        if (deadline.remaining() <= wait) return timeoutResult()
+        await sleep(wait)
+      }
+      if (deadline.expired()) return timeoutResult()
       const query = queries[attempt]
-      const snap = await runOrcaJson(
+      // Keep enough time after the snapshot to actually click once the tab is found: up to 20% of the
+      // remaining budget (capped at the click timeout), so a 10-20s snapshot plus a 27s click both fit.
+      const clickReserve = Math.min(
+        COMPUTER_CLICK_TIMEOUT_MS,
+        Math.max(TAB_CLICK_MIN_RESERVE_MS, Math.floor(deadline.remaining() * 0.2))
+      )
+      const snapshotBudget = Math.min(
+        COMPUTER_SNAPSHOT_TIMEOUT_MS,
+        Math.max(1, deadline.remaining() - clickReserve)
+      )
+      const snap = await runJsonWithin(
         [
           'computer',
           'get-app-state',
           '--app',
-          ORCA_BUNDLE_ID,
+          computerApp,
           `--query=${query}`,
           '--no-screenshot',
           '--json'
         ],
-        8000,
-        tmpdir()
+        snapshotBudget
       )
       if (!snap.ok) {
-        return { ok: false, error: snap.error || '无法读取 Orca 窗口元素' }
+        // Fail fast: one failed/timed-out snapshot ends the attempt instead of retrying other queries.
+        const timedOut = deadline.expired() || isOrcaTimeoutError(snap.error)
+        return {
+          ok: false,
+          ...(timedOut ? { timedOut: true } : {}),
+          error: timedOut ? `读取 Orca 窗口元素超时（${budgetMs}ms）` : snap.error || '无法读取 Orca 窗口元素'
+        }
       }
       const treeText = (snap.result as { snapshot?: { treeText?: string } } | null)?.snapshot?.treeText || ''
       const hits = findChatElementsInTree(treeText, clean)
@@ -1109,20 +1561,27 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
 
       let retryOnNextAttempt = false
       for (const hit of hits) {
+        if (deadline.expired()) return timeoutResult()
         const clickArgs = [
           'computer',
           'click',
           '--app',
-          ORCA_BUNDLE_ID,
+          computerApp,
           '--element-index',
           String(hit.index),
           '--no-screenshot',
           '--json'
         ]
-        let clicked = await runOrcaJson(clickArgs, 8000, tmpdir())
-        if (!clicked.ok && shouldRetryClickWithRestoreWindow(clicked.error)) {
+        let clicked = await runJsonWithin(
+          clickArgs,
+          Math.min(COMPUTER_CLICK_TIMEOUT_MS, Math.max(1, deadline.remaining()))
+        )
+        if (!clicked.ok && shouldRetryClickWithRestoreWindow(clicked.error) && deadline.remaining() > 500) {
           // Explicit user click on 「去查看」 inside Orca: retry once with `--restore-window` when long title ends in `…`.
-          clicked = await runOrcaJson([...clickArgs, '--restore-window'], 8000, tmpdir())
+          clicked = await runJsonWithin(
+            [...clickArgs, '--restore-window'],
+            Math.min(COMPUTER_CLICK_TIMEOUT_MS, deadline.remaining())
+          )
         }
         if (clicked.ok) {
           return { ok: true, via: hit.via }
@@ -1133,19 +1592,23 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
           retryOnNextAttempt = true
           continue
         }
-        return { ok: false, error: lastClickError }
+        const timedOut = deadline.expired() || isOrcaTimeoutError(clicked.error)
+        return { ok: false, ...(timedOut ? { timedOut: true } : {}), error: lastClickError }
       }
-      if (!retryOnNextAttempt) break
+      if (!retryOnNextAttempt || deadline.expired()) break
     }
-    return { ok: false, error: lastClickError || '未在当前窗口找到对应对话标签' }
+    if (lastClickError) return { ok: false, error: lastClickError }
+    if (deadline.expired()) return timeoutResult()
+    return { ok: false, error: '未在当前窗口找到对应对话标签' }
   }
 
   async function probeLaunchDelegation(
     sessionId: string,
     psPrompt: string
   ): Promise<{ ok: boolean; parsed: ParsedDelegatedLaunchPrompt | null }> {
-    const res = await runOrcaJson(
-      ['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'],
+    const { environment } = parseScopedSessionId(sessionId)
+    const res = await callJson(
+      withEnvironment(['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'], environment),
       5000,
       tmpdir()
     )
@@ -1163,73 +1626,225 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
     return { ok: true, parsed: null }
   }
 
+  type EnvMeta = {
+    worktrees: RawPsWorktree[]
+    inboxMessages: RawInboxMessage[]
+    workers: RawWorkerRow[]
+    runs: RawRunRow[]
+  }
+
+  async function fetchEnvironmentData(envName?: string): Promise<{
+    listRes: { ok: boolean; result?: unknown; error?: string }
+    psRes: { ok: boolean; result?: unknown; error?: string }
+    inboxRes: { ok: boolean; result?: unknown; error?: string }
+    workersRes: { ok: boolean; result?: unknown; error?: string }
+    runsRes: { ok: boolean; result?: unknown; error?: string }
+  }> {
+    const [listRes, psRes, inboxResInitial, workersRes, runsRes] = await Promise.all([
+      callJson(withEnvironment(['agent', 'list', '--json'], envName)),
+      callJson(withEnvironment(['worktree', 'ps', '--limit', '200', '--json'], envName)),
+      callJson(withEnvironment(['orchestration', 'inbox', '--limit', '100', '--full', '--json'], envName)),
+      callJson(withEnvironment(['orchestration', 'worker-list', '--limit', '100', '--full', '--json'], envName)),
+      callJson(withEnvironment(['orchestration', 'run-list', '--full', '--json'], envName))
+    ])
+    // If `--limit 100 --full` fails transiently (e.g. oversized bodies), fall back gracefully to smaller pages.
+    let inboxRes = inboxResInitial
+    if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
+      inboxRes = await callJson(withEnvironment(['orchestration', 'inbox', '--limit', '50', '--full', '--json'], envName))
+    }
+    if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
+      inboxRes = await callJson(withEnvironment(['orchestration', 'inbox', '--limit', '20', '--full', '--json'], envName))
+    }
+    return { listRes, psRes, inboxRes, workersRes, runsRes }
+  }
+
+  function buildSessionsFromList(
+    listRes: { ok: boolean; result?: unknown },
+    envName?: string
+  ): LiveSession[] {
+    const rows = ((listRes.result as { agents?: RawAgentRow[] } | null)?.agents ?? []) as RawAgentRow[]
+    const sessions: LiveSession[] = []
+    const remote = Boolean(envName)
+    for (const row of rows) {
+      if (!row.orcaSessionId) continue
+      const updatedAt = typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0
+      sessions.push({
+        id: scopedSessionId(row.orcaSessionId, envName),
+        kind: row.kind === 'terminal' ? 'terminal' : 'chat',
+        agent: row.agent || 'agent',
+        rawState: normalizeState(row.state),
+        worktreeId: row.worktreeId || '',
+        workspace: row.workspace || '未分组工作区',
+        repo: row.repo || '',
+        paneKey: row.paneKey || '',
+        title: (row.title || '').trim() || row.workspace || '未命名对话',
+        lastAssistantMessage: (row.lastAssistantMessage || '').trim(),
+        updatedAt,
+        activeChildCount: 0,
+        hasLiveParent: false,
+        ...(remote ? { host: envName } : {})
+      })
+    }
+    return sessions
+  }
+
+  function collectMeta(data: Awaited<ReturnType<typeof fetchEnvironmentData>>): EnvMeta {
+    const worktrees = ((data.psRes.result as { worktrees?: RawPsWorktree[] } | null)?.worktrees ?? []) as RawPsWorktree[]
+    const inboxMessages = (
+      data.inboxRes.ok ? ((data.inboxRes.result as { messages?: RawInboxMessage[] } | null)?.messages ?? []) : []
+    ) as RawInboxMessage[]
+    const workers = (
+      data.workersRes.ok ? ((data.workersRes.result as { workers?: RawWorkerRow[] } | null)?.workers ?? []) : []
+    ) as RawWorkerRow[]
+    const runs = (data.runsRes.ok ? ((data.runsRes.result as { runs?: RawRunRow[] } | null)?.runs ?? []) : []) as RawRunRow[]
+    return { worktrees, inboxMessages, workers, runs }
+  }
+
+  function enrichOne(
+    _envName: string | undefined,
+    sessions: LiveSession[],
+    meta: EnvMeta,
+    nowMs: number,
+    launchDelegations?: ReadonlyMap<string, ParsedDelegatedLaunchPrompt>
+  ): LiveSession[] {
+    return applyWorktreeHierarchy(
+      sessions,
+      meta.worktrees,
+      meta.inboxMessages,
+      nowMs,
+      meta.workers,
+      meta.runs,
+      launchDelegations ?? new Map()
+    )
+  }
+
+  /** Fetches real chat titles for every bot in an environment (one `bot chats --all` call per bot, parallel). */
+  async function attachBotChatTitles(
+    envName: string | undefined,
+    sessions: LiveSession[],
+    meta: EnvMeta,
+    botList: readonly RawBotListRow[],
+    knownBotNames: readonly string[] = []
+  ): Promise<LiveSession[]> {
+    const botNames = collectBotNamesForEnv(envName, sessions, meta, botList)
+    for (const name of knownBotNames) {
+      if (name && !botNames.some((existing) => existing.toLowerCase() === name.toLowerCase())) {
+        botNames.push(name)
+      }
+    }
+    if (botNames.length === 0) return sessions
+    const results = await Promise.all(
+      botNames.map(async (botName) => {
+        const res = await callJson(
+          withEnvironment(['bot', 'chats', '--bot', botName, '--all', '--json'], envName),
+          10000,
+          tmpdir()
+        )
+        if (!res.ok) {
+          log(`bot chats failed (${envName ?? 'local'}/${botName}): ${res.error || 'unknown error'}`)
+          return { botName, chats: [] as RawBotChatRow[] }
+        }
+        const chats = ((res.result as { chats?: RawBotChatRow[] } | null)?.chats ?? []) as RawBotChatRow[]
+        return { botName, chats }
+      })
+    )
+    let next = sessions
+    for (const { chats } of results) {
+      if (chats.length === 0) continue
+      next = applyBotChatTitles(next, chats, envName)
+    }
+    return next
+  }
+
   return {
     async listSessions(): Promise<LiveSession[]> {
-      const [listRes, psRes, inboxResInitial, workersRes, runsRes] = await Promise.all([
-        runOrcaJson(['agent', 'list', '--json']),
-        runOrcaJson(['worktree', 'ps', '--limit', '200', '--json']),
-        runOrcaJson(['orchestration', 'inbox', '--limit', '100', '--full', '--json']),
-        runOrcaJson(['orchestration', 'worker-list', '--limit', '100', '--full', '--json']),
-        runOrcaJson(['orchestration', 'run-list', '--full', '--json'])
+      const [localData, envRes, botListRes] = await Promise.all([
+        fetchEnvironmentData(),
+        callJson(['environment', 'list', '--json']),
+        callJson(['bot', 'list', '--json'])
       ])
-      if (!listRes.ok) throw new Error(listRes.error || '读取对话列表失败')
-      if (!psRes.ok) throw new Error(psRes.error || '读取后台子任务状态失败')
+      if (!localData.listRes.ok) throw new Error(localData.listRes.error || '读取对话列表失败')
+      if (!localData.psRes.ok) throw new Error(localData.psRes.error || '读取后台子任务状态失败')
 
-      // If `--limit 100 --full` fails transiently (e.g. oversized bodies), fall back gracefully to smaller pages.
-      let inboxRes = inboxResInitial
-      if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
-        inboxRes = await runOrcaJson(['orchestration', 'inbox', '--limit', '50', '--full', '--json'])
-      }
-      if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
-        inboxRes = await runOrcaJson(['orchestration', 'inbox', '--limit', '20', '--full', '--json'])
+      const localSessions = buildSessionsFromList(localData.listRes)
+      const localMeta = collectMeta(localData)
+      const localBotList = botListRes.ok
+        ? (((botListRes.result as { bots?: RawBotListRow[] } | null)?.bots ?? []) as RawBotListRow[])
+        : []
+
+      // Saved remote environments are queried in parallel; any failure is logged and skipped without affecting the rest.
+      let remoteEnvNames: string[] = []
+      if (envRes.ok) {
+        remoteEnvNames = parseRemoteEnvironmentNames(envRes.result)
+      } else {
+        log(`environment list failed: ${envRes.error || 'unknown error'}`)
       }
 
-      const rows = ((listRes.result as { agents?: RawAgentRow[] } | null)?.agents ?? []) as RawAgentRow[]
-      const sessions: LiveSession[] = []
-      const liveIds = new Set<string>()
-      for (const row of rows) {
-        if (!row.orcaSessionId) continue
-        const updatedAt = typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0
-        liveIds.add(bareSessionId(row.orcaSessionId))
-        sessions.push({
-          id: row.orcaSessionId,
-          kind: row.kind === 'terminal' ? 'terminal' : 'chat',
-          agent: row.agent || 'agent',
-          rawState: normalizeState(row.state),
-          worktreeId: row.worktreeId || '',
-          workspace: row.workspace || '未分组工作区',
-          repo: row.repo || '',
-          paneKey: row.paneKey || '',
-          title: (row.title || '').trim() || row.workspace || '未命名对话',
-          lastAssistantMessage: (row.lastAssistantMessage || '').trim(),
-          updatedAt,
-          activeChildCount: 0,
-          hasLiveParent: false
+      const remoteEntries: {
+        envName: string
+        sessions: LiveSession[]
+        meta: EnvMeta
+        botList: RawBotListRow[]
+      }[] = []
+      const remoteResults = await Promise.all(
+        remoteEnvNames.map(async (envName) => {
+          try {
+            const [data, remoteBotListRes] = await Promise.all([
+              fetchEnvironmentData(envName),
+              callJson(withEnvironment(['bot', 'list', '--json'], envName))
+            ])
+            if (!data.listRes.ok) {
+              throw new Error(data.listRes.error || '读取远程对话列表失败')
+            }
+            if (!data.psRes.ok) {
+              throw new Error(data.psRes.error || '读取远程后台子任务状态失败')
+            }
+            const botList = remoteBotListRes.ok
+              ? (((remoteBotListRes.result as { bots?: RawBotListRow[] } | null)?.bots ?? []) as RawBotListRow[])
+              : []
+            return {
+              envName,
+              sessions: buildSessionsFromList(data.listRes, envName),
+              meta: collectMeta(data),
+              botList
+            }
+          } catch (err) {
+            log(`remote environment ${envName} skipped: ${(err as Error).message || 'unknown error'}`)
+            return null
+          }
         })
+      )
+      for (const entry of remoteResults) {
+        if (entry) remoteEntries.push(entry)
       }
+
+      const allSessions: LiveSession[] = [...localSessions]
+      for (const entry of remoteEntries) allSessions.push(...entry.sessions)
 
       // Prune stale cache entries for closed sessions.
+      const liveIds = new Set<string>()
+      for (const s of allSessions) liveIds.add(s.id)
       for (const cachedId of launchPromptCache.keys()) {
         if (!liveIds.has(cachedId)) launchPromptCache.delete(cachedId)
       }
 
-      const worktrees = ((psRes.result as { worktrees?: RawPsWorktree[] } | null)?.worktrees ?? []) as RawPsWorktree[]
-      const inboxMessages = (
-        inboxRes.ok ? ((inboxRes.result as { messages?: RawInboxMessage[] } | null)?.messages ?? []) : []
-      ) as RawInboxMessage[]
-      const workers = (
-        workersRes.ok ? ((workersRes.result as { workers?: RawWorkerRow[] } | null)?.workers ?? []) : []
-      ) as RawWorkerRow[]
-      const runs = (runsRes.ok ? ((runsRes.result as { runs?: RawRunRow[] } | null)?.runs ?? []) : []) as RawRunRow[]
-
-      // First pass enrichment to identify which active/recent non-Bot chats need a one-time full launch prompt probe.
+      // Each environment is enriched separately with its own worktrees/inbox/workers/runs so hosts never mix.
       const nowMs = Date.now()
-      const initialEnriched = applyWorktreeHierarchy(sessions, worktrees, inboxMessages, nowMs, workers, runs)
-      const launchDelegations = new Map<string, ParsedDelegatedLaunchPrompt>()
-      const probeQueue: { sid: string; sessionId: string; prompt: string; promptKey: string }[] = []
+      const localEnriched = enrichOne(undefined, localSessions, localMeta, nowMs)
+      const remoteEnriched = new Map<string, LiveSession[]>()
+      for (const entry of remoteEntries) {
+        remoteEnriched.set(entry.envName, enrichOne(entry.envName, entry.sessions, entry.meta, nowMs))
+      }
+      const initialEnriched: LiveSession[] = [
+        ...localEnriched,
+        ...remoteEntries.flatMap((entry) => remoteEnriched.get(entry.envName) ?? [])
+      ]
 
+      // One-time full launch prompt probe for active/recent non-Bot chats (remote sessions keep their env in sid).
+      const launchDelegations = new Map<string, ParsedDelegatedLaunchPrompt>()
+      const probeQueue: { sid: string; rawId: string; prompt: string; promptKey: string }[] = []
       for (const s of initialEnriched) {
-        const sid = bareSessionId(s.id)
+        const sid = s.id
         if (s.kind !== 'chat' || s.botName || s.promptMailType || s.isDispatchedWorkerPrompt || s.isSupervisedWorker) {
           continue
         }
@@ -1244,7 +1859,8 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         const isActiveOrRecent =
           s.rawState === 'working' || (s.updatedAt > 0 && nowMs - s.updatedAt <= LAUNCH_PROBE_RECENT_WINDOW_MS)
         if (isActiveOrRecent && probeQueue.length < MAX_LAUNCH_PROBES_PER_POLL) {
-          probeQueue.push({ sid, sessionId: s.id, prompt, promptKey })
+          const { rawId } = parseScopedSessionId(s.id)
+          probeQueue.push({ sid, rawId, prompt, promptKey })
         }
       }
 
@@ -1252,7 +1868,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         const probed = await Promise.all(
           probeQueue.map(async (item) => ({
             ...item,
-            outcome: await probeLaunchDelegation(item.sessionId, item.prompt)
+            outcome: await probeLaunchDelegation(item.sid, item.prompt)
           }))
         )
         for (const res of probed) {
@@ -1263,57 +1879,295 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         }
       }
 
-      if (launchDelegations.size === 0) {
-        return initialEnriched
+      let enrichedResult: LiveSession[] = initialEnriched
+      if (launchDelegations.size > 0) {
+        // Re-enrich only environments that actually detected a launch delegation.
+        const localLaunch = new Map<string, ParsedDelegatedLaunchPrompt>()
+        const remoteLaunchByEnv = new Map<string, Map<string, ParsedDelegatedLaunchPrompt>>()
+        for (const [sid, parsed] of launchDelegations.entries()) {
+          const { environment } = parseScopedSessionId(sid)
+          if (!environment) {
+            localLaunch.set(bareSessionId(sid), parsed)
+          } else {
+            const envMap = remoteLaunchByEnv.get(environment) ?? new Map<string, ParsedDelegatedLaunchPrompt>()
+            envMap.set(bareSessionId(sid), parsed)
+            remoteLaunchByEnv.set(environment, envMap)
+          }
+        }
+        const result: LiveSession[] = []
+        if (localLaunch.size > 0) {
+          result.push(...enrichOne(undefined, localSessions, localMeta, nowMs, localLaunch))
+        } else {
+          result.push(...localEnriched)
+        }
+        for (const entry of remoteEntries) {
+          const envLaunch = remoteLaunchByEnv.get(entry.envName)
+          if (!envLaunch || envLaunch.size === 0) {
+            result.push(...(remoteEnriched.get(entry.envName) ?? []))
+          } else {
+            result.push(...enrichOne(entry.envName, entry.sessions, entry.meta, nowMs, envLaunch))
+          }
+        }
+        enrichedResult = result
       }
-      return applyWorktreeHierarchy(sessions, worktrees, inboxMessages, nowMs, workers, runs, launchDelegations)
+
+      // Resolve real bot chat titles for local and remote bot sessions (one cached `bot chats --all` per bot).
+      const activeRemoteEnvNames = remoteEntries.map((entry) => entry.envName)
+      const remoteMetaByEnv = new Map(remoteEntries.map((entry) => [entry.envName, entry.meta]))
+      const withTitles = await Promise.all([
+        attachBotChatTitles(
+          undefined,
+          enrichedResult.filter((s) => !s.host),
+          localMeta,
+          localBotList
+        ),
+        ...activeRemoteEnvNames.map((envName) => {
+          const meta = remoteMetaByEnv.get(envName) ?? { worktrees: [], inboxMessages: [], workers: [], runs: [] }
+          return attachBotChatTitles(
+            envName,
+            enrichedResult.filter((s) => s.host === envName),
+            meta,
+            remoteEntries.find((entry) => entry.envName === envName)?.botList ?? localBotList
+          )
+        })
+      ])
+      return withTitles.flat()
     },
 
-    async focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }> {
+    async focusBotChat(
+      botName: string,
+      sessionId: string,
+      environment?: string,
+      options?: FocusBotChatOptions
+    ): Promise<{ ok: boolean; focused?: boolean; error?: string }> {
       const bot = botName.trim()
-      const bareId = sessionId.replace(/^chat:/, '').replace(/^orca_session_id:/, '').trim()
+      const bareId = bareSessionId(sessionId).replace(/^chat:/, '').replace(/^orca_session_id:/, '').trim()
       if (!bot || !bareId) return { ok: false, error: '缺少 bot 名称或会话编号' }
-      const res = await runOrcaJson(
-        ['bot', 'chats', 'open', `--chat=${bareId}`, `--bot=${bot}`, '--focus', '--json'],
-        10000,
-        tmpdir()
+      const env = environment ?? parseScopedSessionId(sessionId).environment
+      const timeoutMs = Math.max(100, Math.min(options?.timeoutMs ?? 10000, 10000))
+      const res = await runJsonWithin(
+        withEnvironment(['bot', 'chats', 'open', `--chat=${bareId}`, `--bot=${bot}`, '--focus', '--json'], env),
+        timeoutMs
       )
       if (!res.ok) {
         return { ok: false, error: res.error || '打开 bot 对话失败' }
       }
       const focused = (res.result as { focused?: boolean } | null)?.focused
-      if (focused === false) {
-        return { ok: false, error: 'bot 对话已打开但未获得焦点' }
-      }
-      return { ok: true }
+      // A headless paired Orca server (`orca serve`) has no desktop window to focus, so the CLI reports
+      // focused:false even though it opened/updated the chat tab. Treat that as "opened" and let callers
+      // show the workspace in the local window when possible.
+      return { ok: true, ...(focused === false ? { focused: false } : { focused: true }) }
     },
 
     async focusNativeChatTab(
       title: string,
       options?: FocusNativeChatOptions
-    ): Promise<{ ok: boolean; via?: 'tab' | 'sidebar'; error?: string }> {
+    ): Promise<FocusNativeChatResult> {
       return tryClickNativeChat(title, options)
     },
 
     async focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }> {
-      if (session.botName) {
-        const res = await this.focusBotChat(session.botName, session.id)
-        if (res.ok) return { ok: true }
+      const deadline = makeFocusDeadline(focusBudgetMs)
+      const env = session.host ?? parseScopedSessionId(session.id).environment
+      if (env) {
+        // Remote sessions: open the paired bot chat via `--environment`, then try to show that workspace
+        // in this local Orca window through the plugin host API (workspace.list / workspace.open), and
+        // finally focus the matching tab with `computer click` (which also runs against this local window).
+        // The remote Orca may be headless (`orca serve`), so a `focused:false` reply is expected there.
+        const remoteStart = Date.now()
+        const since = (): number => Date.now() - remoteStart
+        let remoteChatOpened = false
+        const bridge = options?.host
+        // Bot home folders can be opened directly by `folder:<id>`; skip the slow `workspace.list` call
+        // unless a non-folder session actually needs its workspace resolved.
+        const needsWorkspaceList = !/^(?:folder:|id:|identity:|path:)/.test((session.worktreeId || '').trim())
+        const botBudget = Math.min(2500, deadline.remaining())
+        const botPromise: Promise<{ ok: boolean; focused?: boolean; error?: string } | null> =
+          session.botName && botBudget > 300
+            ? this.focusBotChat(session.botName, session.id, env, { timeoutMs: botBudget }).then((res) => {
+                remoteChatOpened = res.ok
+                if (res.ok && res.focused !== false) {
+                  return res
+                }
+                log(
+                  `remote focusBotChat (${env}/${session.botName}/${session.id}): ${
+                    res.ok ? 'opened but not focused (remote is headless or unfocused)' : res.error || 'failed'
+                  } (${since()}ms)`
+                )
+                return res
+              })
+            : session.botName
+              ? (log(`remote focusBotChat skipped (${env}/${session.botName}): focus budget exhausted`), Promise.resolve(null))
+              : Promise.resolve(null)
+        const workspacesPromise: Promise<HostWorkspaceRow[] | null> =
+          bridge && needsWorkspaceList
+            ? raceWithTimeout(
+                bridge.listWorkspaces(),
+                Math.min(2500, Math.max(1, deadline.remaining()))
+              ).then(
+                (listed) => (listed === TIMEOUT ? null : listed),
+                (err) => {
+                  log(`remote workspace.list failed (${env}/${session.workspace}): ${(err as Error).message}`)
+                  return null
+                }
+              )
+            : Promise.resolve(null)
+        const [botRes, workspaces] = await Promise.all([botPromise, workspacesPromise])
+        if (botRes?.ok && botRes.focused !== false) {
+          return { ok: true, message: `已在 ${env} 的 Orca 中打开该 Bot 对话` }
+        }
+        if (session.kind === 'terminal' && session.paneKey && deadline.remaining() > 500) {
+          const list = await runJsonWithin(
+            withEnvironment(['terminal', 'list', '--json'], env),
+            Math.min(2500, deadline.remaining())
+          )
+          if (list.ok) {
+            const terms = ((list.result as { terminals?: RawTerminalRow[] } | null)?.terminals ?? []) as RawTerminalRow[]
+            const hit = terms.find((t) => t.tabId && t.leafId && `${t.tabId}:${t.leafId}` === session.paneKey && t.handle)
+            if (hit?.handle && deadline.remaining() > 300) {
+              const sw = await runJsonWithin(
+                withEnvironment(['terminal', 'switch', '--terminal', hit.handle, '--json'], env),
+                Math.min(2500, deadline.remaining())
+              )
+              if (sw.ok && !remoteChatOpened) {
+                return { ok: true, message: `已在 ${env} 的 Orca 中打开该终端` }
+              }
+            }
+          }
+        }
+        // Show the workspace in the local Orca window when this window knows the workspace (or for bot home folders,
+        // which `workspace.open` resolves by `folder:<id>` even on paired hosts).
+        let openedLocally = false
+        if (bridge) {
+          try {
+            const workspaceId = pickWorkspaceIdForSession(session, workspaces ?? [])
+            if (workspaceId) {
+              const openBudget = Math.min(3000, Math.max(500, deadline.remaining() - 1200))
+              const opened = await raceWithTimeout(bridge.openWorkspace(workspaceId), openBudget)
+              if (opened === TIMEOUT) {
+                log(`remote workspace.open timed out (${env}/${session.workspace} -> ${workspaceId}) (${since()}ms)`)
+              } else {
+                openedLocally = true
+                log(`remote workspace.open ok (${env}/${session.workspace} -> ${workspaceId}) (${since()}ms)`)
+              }
+            } else {
+              log(
+                `remote workspace.open skipped (${env}/${session.workspace}): no matching workspace on this window (${
+                  workspaces?.length ?? 0
+                } listed)`
+              )
+            }
+          } catch (err) {
+            log(`remote workspace.open failed (${env}/${session.workspace}): ${(err as Error).message}`)
+          }
+        }
+        if (openedLocally) {
+          // After opening the workspace, click the single most likely chat tab in the local window (the real
+          // chat title from `orca bot chats`, or `主聊天` for Home). Fail fast within the remaining time budget
+          // instead of retrying every candidate title, so the panel never blocks for a minute.
+          const candidateTitles = buildChatFocusCandidates(session)
+          const primary = candidateTitles[0]
+          const remaining = deadline.remaining()
+          if (primary && remaining > 400) {
+            const jumped = await tryClickNativeChat(primary, {
+              initialDelayMs: 350,
+              timeoutMs: Math.min(tabFocusBudgetMs, remaining)
+            })
+            const attempted = [`${primary}${jumped.ok ? ` (via ${jumped.via || 'tab'})` : ''}`]
+            if (jumped.ok) {
+              log(
+                `remote focusNativeChatTab ok (${env}/${primary} via ${jumped.via || 'tab'}) (${since()}ms)`
+              )
+              return { ok: true, message: `已在本机 Orca 切到 ${env} 的会话「${primary}」` }
+            }
+            log(
+              `remote focusNativeChatTab failed (${env}/${primary}): ${
+                jumped.error || 'not found'
+              } (${since()}ms)`
+            )
+            log(`remote focusNativeChatTab candidates tried (${env}): ${attempted.join(' | ')}`)
+            if (jumped.timedOut || deadline.expired()) {
+              return {
+                ok: true,
+                message: `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」，但切换会话标签超时，请手动点击「${sessionDisplayTitle(
+                  session
+                )}」标签`
+              }
+            }
+          } else {
+            log(
+              `remote focusNativeChatTab skipped (${env}/${primary || '(none)'}): focus budget exhausted`
+            )
+          }
+          return {
+            ok: true,
+            message: remoteChatOpened
+              ? `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」，请点击「${sessionDisplayTitle(
+                  session
+                )}」标签查看`
+              : `已在本机 Orca 打开 ${env} 的工作区「${session.workspace}」，请在其中点击「${sessionDisplayTitle(
+                  session
+                )}」标签查看`
+          }
+        }
+        if (session.worktreeId) {
+          const wtSelector = /^(?:folder:|id:|identity:|name:|path:)/.test(session.worktreeId)
+            ? session.worktreeId
+            : `id:${session.worktreeId}`
+          const act =
+            deadline.remaining() > 500
+              ? await runJsonWithin(
+                  withEnvironment(['worktree', 'activate', '--worktree', wtSelector, '--json'], env),
+                  Math.min(3000, deadline.remaining())
+                )
+              : { ok: false, error: 'focus budget exhausted' }
+          if (act.ok && !remoteChatOpened) {
+            return {
+              ok: true,
+              message: `已通知 ${env} 的 Orca 打开工作区「${session.workspace}」，请在那边的 Orca 里查看「${session.title}」`
+            }
+          }
+        }
+        if (remoteChatOpened) {
+          return {
+            ok: true,
+            message: `已在 ${env} 上打开该对话，但本机窗口无法切到它的工作区「${session.workspace}」；可在 Orca 的 ${env} 工作区里查看「${session.title}」`
+          }
+        }
+        return { ok: false, message: `这是 ${env} 上的会话，请在 ${env} 的 Orca 窗口里查看「${session.title}」` }
       }
-      if (session.kind === 'terminal' && session.paneKey) {
-        const list = await runOrcaJson(['terminal', 'list', '--json'])
+
+      if (session.botName) {
+        const res = await this.focusBotChat(session.botName, session.id, undefined, {
+          timeoutMs: Math.min(4000, deadline.remaining())
+        })
+        if (res.ok && res.focused !== false) return { ok: true }
+      }
+      if (session.kind === 'terminal' && session.paneKey && deadline.remaining() > 500) {
+        const list = await runJsonWithin(['terminal', 'list', '--json'], Math.min(2500, deadline.remaining()))
         if (list.ok) {
           const terms = ((list.result as { terminals?: RawTerminalRow[] } | null)?.terminals ?? []) as RawTerminalRow[]
           const hit = terms.find((t) => t.tabId && t.leafId && `${t.tabId}:${t.leafId}` === session.paneKey && t.handle)
-          if (hit?.handle) {
-            const sw = await runOrcaJson(['terminal', 'switch', '--terminal', hit.handle, '--json'])
+          if (hit?.handle && deadline.remaining() > 300) {
+            const sw = await runJsonWithin(
+              ['terminal', 'switch', '--terminal', hit.handle, '--json'],
+              Math.min(2500, deadline.remaining())
+            )
             if (sw.ok) return { ok: true }
           }
         }
       }
-      if (session.kind === 'chat') {
-        const jumped = await tryClickNativeChat(session.title)
+      if (session.kind === 'chat' && deadline.remaining() > 800) {
+        const jumped = await tryClickNativeChat(session.title, {
+          timeoutMs: Math.min(tabFocusBudgetMs, deadline.remaining())
+        })
         if (jumped.ok) return { ok: true }
+        if (jumped.timedOut || deadline.expired()) {
+          return {
+            ok: true,
+            message: `已打开工作区「${session.workspace}」，但切换会话标签超时，请手动点击「${session.title}」标签`
+          }
+        }
       }
       if (!session.worktreeId) {
         return { ok: false, message: `请在左侧栏点击工作区「${session.workspace}」中的「${session.title}」` }
@@ -1321,15 +2175,21 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       const wtSelector = /^(?:folder:|id:|identity:|name:|path:)/.test(session.worktreeId)
         ? session.worktreeId
         : `id:${session.worktreeId}`
-      const act = await runOrcaJson(['worktree', 'activate', '--worktree', wtSelector, '--json'])
+      const act =
+        deadline.remaining() > 500
+          ? await runJsonWithin(['worktree', 'activate', '--worktree', wtSelector, '--json'], Math.min(2500, deadline.remaining()))
+          : { ok: false, error: 'focus budget exhausted' }
       if (!act.ok) {
         return {
           ok: false,
           message: `未能自动切到该标签，请在左侧栏打开「${session.workspace}」中的「${session.title}」`
         }
       }
-      if (session.kind === 'chat') {
-        const jumped = await tryClickNativeChat(session.title, { initialDelayMs: 180 })
+      if (session.kind === 'chat' && deadline.remaining() > 500) {
+        const jumped = await tryClickNativeChat(session.title, {
+          initialDelayMs: 180,
+          timeoutMs: Math.min(tabFocusBudgetMs, deadline.remaining())
+        })
         if (jumped.ok) return { ok: true }
       }
       return { ok: true, message: `已打开工作区「${session.workspace}」，点击「${session.title}」即可` }
@@ -1341,18 +2201,25 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       if (session.kind !== 'chat') {
         return { ok: false, message: '终端类智能体请点击「去查看」后在终端中回复' }
       }
-      const res = await runOrcaJson(
-        ['agent', 'send', '--json', '--id', formatSessionRef(session.id), `--text=${body}`],
+      const env = session.host ?? parseScopedSessionId(session.id).environment
+      const res = await callJson(
+        withEnvironment(
+          ['agent', 'send', '--json', '--id', formatSessionRef(session.id), `--text=${body}`],
+          env
+        ),
         20000
       )
       if (!res.ok) {
         return { ok: false, message: res.error || '发送回复失败' }
       }
-      return { ok: true, message: '已发送回复，状态已切回进行中' }
+      return { ok: true, message: env ? `已发送回复到 ${env}，状态已切回进行中` : '已发送回复，状态已切回进行中' }
     },
 
     async readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }> {
-      const res = await runOrcaJson(['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'])
+      const env = parseScopedSessionId(sessionId).environment
+      const res = await callJson(
+        withEnvironment(['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'], env)
+      )
       if (!res.ok) {
         return { ok: false, text: '', error: res.error || '读取对话记录失败' }
       }

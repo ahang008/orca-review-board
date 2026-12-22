@@ -23,6 +23,8 @@ export interface LiveSession {
   botName?: string
   /** Activity/tab title reported by Orca worktree ps (may differ from conversationName on Bot home chats). */
   activityTitle?: string
+  /** Real chat title resolved from `orca bot chats` (the tab label; `Home` for a Bot's home chat). */
+  chatTitle?: string
   /** Latest prompt text that triggered this session's current/last turn (from worktree ps). */
   prompt?: string
   /** Epoch ms when the current rawState began (from worktree ps `stateStartedAt`). */
@@ -49,6 +51,8 @@ export interface LiveSession {
   lastIncomingDelegationAt?: number
   /** Display name of the live Bot or upstream coordinator reviewing this session's delegated turn. */
   delegatedReviewerName?: string
+  /** Remote paired environment name (e.g. `studio-mac`) when this session comes from another Orca host; undefined for local sessions. */
+  host?: string
 }
 
 export interface ReviewCard {
@@ -70,6 +74,10 @@ export interface ReviewCard {
   updatedAt: number
   reviewSinceAt: number | null
   completedAt: number | null
+  /** Remote paired environment name (e.g. `studio-mac`); undefined for locally hosted sessions. */
+  host?: string
+  /** Real chat title resolved from `orca bot chats` for Bot chats. */
+  chatTitle?: string
 }
 
 export interface WorkspaceOption {
@@ -77,6 +85,8 @@ export interface WorkspaceOption {
   repo: string
   reviewCount: number
   workingCount: number
+  /** Remote paired environment name (e.g. `studio-mac`); undefined for local workspaces. */
+  host?: string
 }
 
 export interface BoardSettingsView {
@@ -85,6 +95,15 @@ export interface BoardSettingsView {
   showLastReply: boolean
   notifyOnReviewReady: boolean
   hiddenWorkspaces: string[]
+}
+
+export type FocusNoticeTone = 'success' | 'warning' | 'danger' | 'neutral'
+
+/** Result of a background remote-focus run, pushed once via `board.changed`. */
+export interface FocusNotice {
+  at: number
+  tone: FocusNoticeTone
+  text: string
 }
 
 export interface BoardSnapshot {
@@ -99,6 +118,8 @@ export interface BoardSnapshot {
   }
   refreshedAt: number
   error: string | null
+  /** Present only on the one `board.changed` push reporting a background focus outcome. */
+  focusNotice?: FocusNotice
 }
 
 export interface ActionResult {
