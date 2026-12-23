@@ -14,8 +14,16 @@ declare module 'node:child_process' {
   ): unknown
 }
 
+declare module 'node:buffer' {
+  export const Buffer: {
+    byteLength(text: string): number
+  }
+}
+
 declare module 'node:fs' {
   export function existsSync(path: string): boolean
+  export function writeFileSync(path: string, data: string, encoding?: string): void
+  export function unlinkSync(path: string): void
 }
 
 declare module 'node:os' {

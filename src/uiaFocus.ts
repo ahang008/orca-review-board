@@ -1,10 +1,18 @@
 // Fast Windows UI Automation focus path for native chat tabs.
-// `orca computer get-app-state` builds a full accessibility snapshot that takes 4-20s on this machine,
-// far too slow for a click on 「去查看」. This module talks to UI Automation directly through a short
-// PowerShell script: scanning Orca's tree takes ~0.3s and invoking a tab/sidebar row switches the
-// session in ~2-4s (two invokes when the window is unfocused/locked). Only used on Windows; other
-// platforms fall through to the existing `orca computer` snapshot/click path.
+// `orca computer get-app-state` builds a full accessibility snapshot that can take 4-20s,
+// far too slow for a click on 「去查看」. This module talks to Windows UI Automation directly
+// through a short PowerShell script stored in a temporary `.ps1` file: it only loads the
+// built-in `UIAutomationClient` / `UIAutomationTypes` assemblies (no runtime C# compilation,
+// no base64 command payload and no Orca-internal CSS class selectors):
+//  - elements are matched by accessible ControlType (`Button`) and Name strings;
+//  - the window is restored through UIA's own `WindowPattern` when minimized.
+// If anything fails or times out, the caller (`orcaCli.ts`) falls back to the public
+// `orca computer get-app-state` / `orca computer click` path, and finally returns a
+// graceful `{ ok: false }` result that never breaks the rest of the board.
 import { execFile } from 'node:child_process'
+import { unlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 
 export interface UiaFocusResult {
   ok: boolean
@@ -17,25 +25,19 @@ export interface UiaFocusResult {
 export type UiaFocusRunner = (title: string, timeoutMs: number) => Promise<UiaFocusResult>
 
 /**
- * The script reads its inputs from env vars (ORCA_RB_FOCUS_TITLE / ORCA_RB_FOCUS_TIMEOUT_MS) so the
- * only argument is the ASCII base64 of the script itself. It prints one compact JSON line:
+ * PowerShell script run with `-NoProfile -NonInteractive -ExecutionPolicy Bypass -File <tmp.ps1>`.
+ * Inputs come from env vars (`ORCA_RB_FOCUS_TITLE` / `ORCA_RB_FOCUS_TIMEOUT_MS`) so the title is
+ * never interpolated into the script text. It prints one compact JSON line:
  * { ok, via, alreadyActive, error, elapsedMs }.
  */
 export const WINDOWS_UIA_FOCUS_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class OrcaReviewFocus {
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
-  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
-}
-"@
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $title = ($env:ORCA_RB_FOCUS_TITLE -replace '\s+', ' ').Trim()
 $timeoutMs = 8500
-if ($env:ORCA_RB_FOCUS_TIMEOUT_MS) { $timeoutMs = [Math]::Max(1200, [int]$env:ORCA_RB_FOCUS_TIMEOUT_MS) }
+if ($env:ORCA_RB_FOCUS_TIMEOUT_MS) { $timeoutMs = [Math]::Max(600, [int]$env:ORCA_RB_FOCUS_TIMEOUT_MS) }
 $result = [ordered]@{ ok = $false; via = $null; alreadyActive = $false; error = $null; elapsedMs = 0 }
 function Emit($r) {
   $r.elapsedMs = $sw.ElapsedMilliseconds
@@ -46,14 +48,22 @@ if ([string]::IsNullOrWhiteSpace($title)) { $result.error = 'missing_title'; Emi
 $titleComma = $title + ','
 $titleMid = $title + ' ' + [char]0x00B7 + ' '
 function Norm([string]$s) { return ($s -replace '\s+', ' ').Trim() }
-function Test-TabTitle([string]$name) {
+function Test-TabName([string]$name) {
   if (-not $name) { return $false }
   $n = Norm $name
-  return $n.StartsWith($titleComma) -or $n -eq $title
+  if ($n -eq $title) { return $true }
+  if ($n.StartsWith($titleComma)) { return $true }
+  $stripped = $n -replace '\s+(关闭选项卡|Close tab)$', ''
+  if ($stripped -ne $n) {
+    return ($stripped -eq $title -or $stripped.StartsWith($titleComma))
+  }
+  return $false
 }
-function Test-SideTitle([string]$name) {
+function Test-SideName([string]$name) {
   if (-not $name) { return $false }
-  return $name.StartsWith($titleMid) -or (Norm $name) -eq $title
+  $n = Norm $name
+  if ($n -eq $title) { return $true }
+  return $n.StartsWith($titleMid)
 }
 $proc = $null
 foreach ($p in @(Get-Process -Name Orca -ErrorAction SilentlyContinue)) {
@@ -62,32 +72,34 @@ foreach ($p in @(Get-Process -Name Orca -ErrorAction SilentlyContinue)) {
   if ($p.MainWindowTitle -eq 'Orca') { break }
 }
 if ($null -eq $proc) { $result.error = 'orca_window_not_found'; Emit $result }
-$h = [IntPtr]$proc.MainWindowHandle
-if ([OrcaReviewFocus]::IsIconic($h)) {
-  [void][OrcaReviewFocus]::ShowWindow($h, 9)
-  Start-Sleep -Milliseconds 180
-}
-$win = [System.Windows.Automation.AutomationElement]::FromHandle($h)
-$activeRe = [regex]'(^|\s)bg-pill-active-bg(\s|$)'
+$win = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$proc.MainWindowHandle)
+# Restore a minimized window through UI Automation's WindowPattern (no native calls, no compiled code).
+try {
+  $wp = $null
+  if ($win.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$wp)) {
+    if ($wp.Current.WindowVisualState -eq [System.Windows.Automation.WindowVisualState]::Minimized) {
+      $wp.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Normal)
+      Start-Sleep -Milliseconds 180
+    }
+  }
+} catch {}
 function Find-State {
-  $state = @{ tab = $null; sides = @(); activeMatch = $false; activeTitle = $null }
+  $state = @{ tab = $null; tabs = @(); sides = @() }
   try {
     $all = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
   } catch { return $state }
   for ($i = 0; $i -lt $all.Count; $i++) {
     try {
       $e = $all.Item($i)
-      $c = $e.Current.ClassName
-      if (-not $c) { continue }
-      $n = $e.Current.Name
-      if ($c.Contains('w-full group relative flex items-center h-pill')) {
-        if ($activeRe.IsMatch($c)) {
-          $state.activeTitle = $n
-          if (Test-TabTitle $n) { $state.activeMatch = $true }
-        }
-        if ($null -eq $state.tab -and (Test-TabTitle $n)) { $state.tab = $e }
-      } elseif ($c.Contains('bot-chat')) {
-        if (Test-SideTitle $n) { $state.sides += $e }
+      $c = $e.Current
+      if ($c.ControlType.ProgrammaticName -ne 'ControlType.Button') { continue }
+      $n = $c.Name
+      if (-not $n) { continue }
+      if (Test-TabName $n) {
+        $state.tabs += $e
+        if ($null -eq $state.tab) { $state.tab = $e }
+      } elseif (Test-SideName $n) {
+        $state.sides += $e
       }
     } catch {}
   }
@@ -104,29 +116,16 @@ function Invoke-El($el) {
   } catch {}
   return $false
 }
-function Wait-Match([int]$ms) {
-  $until = $sw.ElapsedMilliseconds + [Math]::Max(100, $ms)
-  while ($sw.ElapsedMilliseconds -lt $until) {
-    Start-Sleep -Milliseconds 100
-    $s = Find-State
-    if ($s.activeMatch) { return $true }
-  }
-  return $false
-}
 # The workspace.open before this call can take a moment to render its tabs; poll briefly for them.
 $state = Find-State
-while (-not ($state.tab -or $state.sides.Count -gt 0 -or $state.activeMatch) -and $sw.ElapsedMilliseconds -lt 1100) {
+while (-not ($state.tab -or $state.sides.Count -gt 0) -and $sw.ElapsedMilliseconds -lt 1100) {
   Start-Sleep -Milliseconds 120
   $state = Find-State
-}
-if ($state.activeMatch) {
-  $result.ok = $true; $result.via = 'tab'; $result.alreadyActive = $true
-  Emit $result
 }
 # Tab buttons switch the real session tab. Invoke blocks ~2s while the renderer handles the
 # click; when the window is unfocused/locked the first invoke may only activate the renderer and
 # a later invoke switches the tab (right as the Invoke call returns). Retry up to 3 times while
-# enough budget remains for a full ~2.2s invoke + emit; check active state right after each invoke.
+# enough budget remains for a full ~2.2s invoke + emit.
 $minInvokeMs = 2500
 $tried = @()
 $tabRounds = 0
@@ -136,54 +135,44 @@ while ($tabRounds -lt 3 -and $sw.ElapsedMilliseconds -lt ($timeoutMs - $minInvok
   $tabRounds++
   if (-not (Invoke-El $fresh.tab)) { break }
   $tried += 'tab'
-  if ((Find-State).activeMatch) {
-    $result.ok = $true; $result.via = 'tab'
-    Emit $result
-  }
-  if (Wait-Match 140) {
-    $result.ok = $true; $result.via = 'tab'
-    Emit $result
-  }
+  $result.ok = $true; $result.via = 'tab'
+  Emit $result
 }
 # A sidebar row is used only when its visible label names exactly one chat (「主聊天」 rows repeat per bot).
 if ($state.sides.Count -eq 1 -and $sw.ElapsedMilliseconds -lt ($timeoutMs - $minInvokeMs)) {
   $freshSide = Find-State
   if ($freshSide.sides.Count -eq 1 -and (Invoke-El $freshSide.sides[0])) {
     $tried += 'sidebar'
-    if ((Find-State).activeMatch -or (Wait-Match 140)) {
-      $result.ok = $true; $result.via = 'sidebar'
-      Emit $result
-    }
+    $result.ok = $true; $result.via = 'sidebar'
+    Emit $result
   }
 }
-$final = Find-State
 if ($tried.Count -eq 0 -and $state.sides.Count -ne 1) { $result.error = 'chat_element_not_found' }
 else { $result.error = 'invoked_but_not_active:' + ($tried -join '+') }
-if ($final.activeTitle) {
-  $result.error = $result.error + ':active=' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($final.activeTitle))
-}
 Emit $result
 `
 
-/** UTF-16LE base64 without depending on Node's Buffer type (keeps the plugin's minimal `node.d.ts` enough). */
-export function utf16leBase64(text: string): string {
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-  const bytes: number[] = []
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i)
-    bytes.push(code & 0xff, (code >> 8) & 0xff)
+let scriptFilePath: string | null = null
+
+/** Writes the script once per process to a temp file and returns its path. */
+export function uiaFocusScriptPath(): string {
+  if (scriptFilePath) return scriptFilePath
+  const file = path.join(tmpdir(), `orca-review-board-uia-${process.pid}.ps1`)
+  // UTF-8 BOM so Windows PowerShell 5.1 reads the Chinese UI labels in the script correctly.
+  writeFileSync(file, `\uFEFF${WINDOWS_UIA_FOCUS_SCRIPT}`, 'utf8')
+  scriptFilePath = file
+  return file
+}
+
+/** Removes the temp script file (best-effort; called on worker deactivation). */
+export function cleanupUiaFocusScript(): void {
+  if (!scriptFilePath) return
+  try {
+    unlinkSync(scriptFilePath)
+  } catch {
+    // ignore
   }
-  let out = ''
-  for (let i = 0; i < bytes.length; i += 3) {
-    const b0 = bytes[i]
-    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0
-    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0
-    out += alphabet[b0 >> 2]
-    out += alphabet[((b0 & 3) << 4) | (b1 >> 4)]
-    out += i + 1 < bytes.length ? alphabet[((b1 & 15) << 2) | (b2 >> 6)] : '='
-    out += i + 2 < bytes.length ? alphabet[b2 & 63] : '='
-  }
-  return out
+  scriptFilePath = null
 }
 
 /** Runs the direct UIA tab activation script on Windows. Never rejects; fails within `timeoutMs`. */
@@ -192,7 +181,6 @@ export function runWindowsUiaFocus(title: string, timeoutMs: number): Promise<Ui
   if (!clean) return Promise.resolve({ ok: false, error: 'missing_title' })
   const totalMs = Math.max(600, Math.floor(timeoutMs))
   const innerMs = Math.max(450, totalMs - 700)
-  const encoded = utf16leBase64(WINDOWS_UIA_FOCUS_SCRIPT)
   return new Promise((resolve) => {
     let settled = false
     const finish = (value: UiaFocusResult): void => {
@@ -201,9 +189,10 @@ export function runWindowsUiaFocus(title: string, timeoutMs: number): Promise<Ui
       resolve(value)
     }
     try {
+      const scriptPath = uiaFocusScriptPath()
       execFile(
         'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
         {
           timeout: totalMs,
           maxBuffer: 2 * 1024 * 1024,
