@@ -2,6 +2,14 @@
 export type RawAgentState = 'working' | 'blocked' | 'waiting' | 'done'
 export type ReviewBucket = 'review' | 'working' | 'done'
 export type WorkspaceScopeSetting = 'all' | 'focused'
+/**
+ * Explicit ownership/source marker for a live session.
+ * - `local`: session runs on this Orca host and keeps the existing local attribution logic.
+ * - `remote-unverified`: session comes from a paired remote environment; its ownership cannot be
+ *   proven by local heuristics/ledger, so it is treated fail-closed by default (hidden unless the
+ *   user explicitly opts in to show remote unverified sessions).
+ */
+export type ReviewOwnership = 'local' | 'remote-unverified'
 
 export interface LiveSession {
   id: string
@@ -53,6 +61,10 @@ export interface LiveSession {
   delegatedReviewerName?: string
   /** Remote paired environment name (e.g. `studio-mac`) when this session comes from another Orca host; undefined for local sessions. */
   host?: string
+  /** Execution host id for remote sessions (e.g. `runtime:<environmentId>`); undefined for local sessions. */
+  hostId?: string
+  /** Explicit source/ownership marker; remote sessions are `remote-unverified`, local sessions `local`. */
+  ownership?: ReviewOwnership
 }
 
 export interface ReviewCard {
@@ -76,6 +88,8 @@ export interface ReviewCard {
   completedAt: number | null
   /** Remote paired environment name (e.g. `studio-mac`); undefined for locally hosted sessions. */
   host?: string
+  /** Explicit source/ownership marker; remote cards show a visible "远程未验证" badge. */
+  ownership?: ReviewOwnership
   /** Real chat title resolved from `orca bot chats` for Bot chats. */
   chatTitle?: string
 }
@@ -94,6 +108,8 @@ export interface BoardSettingsView {
   showCompleted: boolean
   showLastReply: boolean
   notifyOnReviewReady: boolean
+  /** Opt-in switch for remote-paired sessions whose ownership cannot be verified locally (default false). */
+  showRemoteUnverified: boolean
   hiddenWorkspaces: string[]
 }
 
@@ -120,6 +136,10 @@ export interface BoardSnapshot {
   error: string | null
   /** Present only on the one `board.changed` push reporting a background focus outcome. */
   focusNotice?: FocusNotice
+  /** Number of remote-unverified sessions currently hidden by the default fail-closed policy. */
+  hiddenRemoteCount?: number
+  /** Present when a pushed snapshot was trimmed to stay under Orca's 256 KiB panel-post limit. */
+  truncatedNotice?: string
 }
 
 export interface ActionResult {

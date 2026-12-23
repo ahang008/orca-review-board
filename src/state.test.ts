@@ -11,6 +11,7 @@ import {
   findChatElementsInTree,
   formatSessionRef,
   parseRemoteEnvironmentNames,
+  parseSavedEnvironments,
   parseDelegatedLaunchPrompt,
   parseInterAgentPrompt,
   parseScopedSessionId,
@@ -28,12 +29,15 @@ import {
   buildCards,
   compactReply,
   emptyStore,
+  isRemoteUnverified,
   markCardDone,
   markCardWorking,
   parseHiddenWorkspaces,
   reconcileSessions,
-  reopenCardToReview
+  reopenCardToReview,
+  sessionOwnership
 } from './state'
+import { WINDOWS_UIA_FOCUS_SCRIPT } from './uiaFocus'
 
 function session(overrides: Partial<LiveSession> = {}): LiveSession {
   return {
@@ -2040,5 +2044,310 @@ describe('review state machine', () => {
     assert.deepEqual(uiaCalls, ['调研短信/来电转发飞书方案'])
     assert.equal(calls.some((a) => a[0] === 'computer'), false, 'fast UIA path should not call slow orca computer snapshots')
     assert.ok(elapsed < 3000, `UIA path should complete quickly, took ${elapsed}ms`)
+  })
+
+  test('local listSessions returns immediately while remote polling is isolated, cached, and backed off on failure', async () => {
+    let remoteMode: 'ok' | 'fail' = 'ok'
+    const envCalls: string[][] = []
+    const runJson = async (args: string[]): Promise<{ ok: boolean; result?: unknown; error?: string }> => {
+      const envIdx = args.indexOf('--environment')
+      const env = envIdx >= 0 ? args[envIdx + 1] : undefined
+      if (args[0] === 'environment' && args[1] === 'list') {
+        return {
+          ok: true,
+          result: {
+            environments: [
+              { id: 'env-id-1', name: 'studio-mac' },
+              { id: 'env-id-2', name: 'offline-box' }
+            ]
+          }
+        }
+      }
+      if (args[0] === 'bot' && args[1] === 'list') return { ok: true, result: { bots: [] } }
+      if (env) {
+        envCalls.push(args)
+        if (env === 'offline-box' || remoteMode === 'fail') {
+          await new Promise((resolve) => setTimeout(resolve, 60))
+          return { ok: false, error: 'host unreachable' }
+        }
+        if (args[0] === 'agent' && args[1] === 'list') {
+          return {
+            ok: true,
+            result: {
+              agents: [
+                {
+                  orcaSessionId: 'remote-1',
+                  kind: 'chat',
+                  agent: 'dsh',
+                  state: 'waiting',
+                  worktreeId: 'folder:remote-folder',
+                  workspace: 'demo-bot',
+                  repo: 'Bots',
+                  paneKey: 'pane-remote',
+                  title: 'demo-bot',
+                  lastAssistantMessage: '远端等你确认。',
+                  updatedAt: 5000
+                }
+              ]
+            }
+          }
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return {
+            ok: true,
+            result: {
+              worktrees: [
+                {
+                  worktreeId: 'folder:remote-folder',
+                  repo: 'Bots',
+                  bot: 'demo-bot',
+                  displayName: 'demo-bot',
+                  hostId: 'runtime:env-id-1',
+                  agents: []
+                }
+              ]
+            }
+          }
+        }
+        if (args[0] === 'orchestration') {
+          if (args[1] === 'inbox') return { ok: true, result: { messages: [] } }
+          if (args[1] === 'worker-list') return { ok: true, result: { workers: [] } }
+          if (args[1] === 'run-list') return { ok: true, result: { runs: [] } }
+        }
+        if (args[0] === 'bot' && args[1] === 'chats') return { ok: true, result: { chats: [] } }
+        return { ok: true, result: {} }
+      }
+      // Local host
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return {
+          ok: true,
+          result: {
+            agents: [
+              {
+                orcaSessionId: 'local-1',
+                kind: 'chat',
+                agent: 'dsh',
+                state: 'done',
+                worktreeId: 'wt-local',
+                workspace: '前端改版',
+                repo: 'web-client',
+                paneKey: 'pane-local',
+                title: '本地会话',
+                lastAssistantMessage: '本地回复。',
+                updatedAt: 4000
+              }
+            ]
+          }
+        }
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') return { ok: true, result: { worktrees: [] } }
+      if (args[0] === 'orchestration') {
+        if (args[1] === 'inbox') return { ok: true, result: { messages: [] } }
+        if (args[1] === 'worker-list') return { ok: true, result: { workers: [] } }
+        if (args[1] === 'run-list') return { ok: true, result: { runs: [] } }
+      }
+      if (args[0] === 'bot' && args[1] === 'chats') return { ok: true, result: { chats: [] } }
+      return { ok: true, result: {} }
+    }
+    const logs: string[] = []
+    const adapter = createOrcaCliAdapter({
+      log: (m) => logs.push(m),
+      runJson,
+      hostPoll: { timeoutMs: 100, backoffBaseMs: 60_000, maxBackoffMs: 60_000, botTitleTtlMs: 0 }
+    })
+    const started = Date.now()
+    const first = await adapter.listSessions()
+    const elapsed = Date.now() - started
+    assert.ok(elapsed < 250, `listSessions must not wait on remote hosts, took ${elapsed}ms`)
+    assert.equal(first.length, 1)
+    assert.equal(first[0].id, 'local-1')
+    assert.equal(first[0].ownership, 'local')
+
+    // Let the background poll finish, then read the cache / next listSessions result.
+    await adapter.refreshRemoteHosts?.(false)
+    const second = await adapter.listSessions()
+    const remote = second.find((s) => s.id === 'env:studio-mac/remote-1')
+    assert.ok(remote, 'cached remote session should be included on the next poll')
+    assert.equal(remote.host, 'studio-mac')
+    assert.equal(remote.hostId, 'runtime:env-id-1')
+    assert.equal(remote.ownership, 'remote-unverified')
+    const cache = adapter.getCachedSessions?.()
+    assert.equal(cache?.remoteEnvNames.includes('studio-mac'), true)
+    assert.equal(cache?.remotes['offline-box']?.consecutiveFailures, 1)
+    assert.ok((cache?.remotes['offline-box']?.retryAfter ?? 0) > Date.now())
+    assert.ok(logs.some((line) => line.includes('remote environment offline-box poll failed')))
+
+    // A successful remote host that later fails keeps its last good sessions cached.
+    remoteMode = 'fail'
+    await adapter.refreshRemoteHosts?.(true)
+    const third = await adapter.listSessions()
+    assert.ok(third.some((s) => s.id === 'env:studio-mac/remote-1'), 'failed remote keeps last good cached sessions')
+    const afterFail = adapter.getCachedSessions?.()
+    assert.equal(afterFail?.remotes['studio-mac']?.consecutiveFailures, 1)
+    assert.equal(afterFail?.remotes['studio-mac']?.sessions.length, 1)
+
+    // Respect backoff: a non-forced refresh before retryAfter does not call the offline host again.
+    const callsBefore = envCalls.filter((a) => a.includes('offline-box')).length
+    await adapter.refreshRemoteHosts?.(false)
+    const callsAfter = envCalls.filter((a) => a.includes('offline-box')).length
+    assert.equal(callsAfter, callsBefore, 'offline host must be skipped until its backoff expires')
+  })
+
+  test('remote-unverified sessions are fail-closed by default and opt-in shows them with visible ownership', () => {
+    assert.equal(sessionOwnership(session({ id: 'local-1' })), 'local')
+    assert.equal(sessionOwnership(session({ id: 'env:studio-mac/abc', host: 'studio-mac' })), 'remote-unverified')
+    assert.equal(sessionOwnership(session({ id: 'env:studio-mac/abc' })), 'remote-unverified')
+    assert.equal(
+      sessionOwnership(session({ id: 'explicit-local', ownership: 'local', host: 'studio-mac' })),
+      'local'
+    )
+    assert.equal(isRemoteUnverified(session({ id: 'env:studio-mac/abc' })), true)
+    assert.equal(isRemoteUnverified(session({ id: 'local-1' })), false)
+
+    const remote = session({
+      id: 'env:studio-mac/remote-1',
+      host: 'studio-mac',
+      hostId: 'runtime:studio-mac',
+      rawState: 'waiting',
+      updatedAt: 4000
+    })
+    const local = session({ id: 'local-1', updatedAt: 3000 })
+
+    // Default reconcile: remote session creates no record and never enters review.
+    const hidden = reconcileSessions(emptyStore(), [local, remote], { now: 5000, seedExistingDoneOnFirstRun: false })
+    assert.equal(hidden.store.records['env:studio-mac/remote-1'], undefined)
+    assert.equal(hidden.store.records['local-1'].bucket, 'review')
+    assert.equal(hidden.newlyInReview.length, 0)
+
+    // Default buildCards: remote card hidden and counted.
+    const hiddenCards = buildCards(hidden.store, [local, remote], [])
+    assert.deepEqual(hiddenCards.cards.map((c) => c.id), ['local-1'])
+    assert.equal(hiddenCards.hiddenRemoteCount, 1)
+    assert.equal(hiddenCards.cards[0].ownership, 'local')
+
+    // Explicit opt-in: remote session enters review and is visibly marked.
+    const shown = reconcileSessions(emptyStore(), [local, remote], {
+      now: 5000,
+      seedExistingDoneOnFirstRun: false,
+      showRemoteUnverified: true
+    })
+    assert.equal(shown.store.records['env:studio-mac/remote-1'].bucket, 'review')
+    const shownCards = buildCards(shown.store, [local, remote], [], { showRemoteUnverified: true })
+    assert.equal(shownCards.hiddenRemoteCount, 0)
+    const remoteCard = shownCards.cards.find((c) => c.id === 'env:studio-mac/remote-1')
+    assert.equal(remoteCard?.ownership, 'remote-unverified')
+    assert.equal(remoteCard?.host, 'studio-mac')
+    const localCard = shownCards.cards.find((c) => c.id === 'local-1')
+    assert.equal(localCard?.ownership, 'local')
+
+    // With opt-in off, a previously recorded remote session stays frozen (no new card, count reported).
+    const frozen = reconcileSessions(shown.store, [remote, { ...remote, rawState: 'done', updatedAt: 9000 }], {
+      now: 10_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(frozen.store.records['env:studio-mac/remote-1'].bucket, 'review')
+    const frozenCards = buildCards(frozen.store, [remote], [])
+    assert.equal(frozenCards.cards.length, 0)
+    assert.equal(frozenCards.hiddenRemoteCount, 1)
+  })
+
+  test('same-named workspaces on different hosts never collide and workspace pick validates hostId', () => {
+    const local = session({ id: 'local-1', workspace: 'demo-bot', worktreeId: 'folder:local-folder', updatedAt: 3000 })
+    const remote = session({
+      id: 'env:studio-mac/remote-1',
+      workspace: 'demo-bot',
+      host: 'studio-mac',
+      hostId: 'runtime:studio-mac',
+      worktreeId: 'folder:remote-folder',
+      rawState: 'working',
+      updatedAt: 4000
+    })
+    const reconciled = reconcileSessions(emptyStore(), [local, remote], {
+      now: 5000,
+      seedExistingDoneOnFirstRun: false,
+      showRemoteUnverified: true
+    })
+    const { cards, workspaces } = buildCards(reconciled.store, [local, remote], [], { showRemoteUnverified: true })
+    assert.equal(cards.length, 2)
+    assert.equal(workspaces.length, 2)
+    assert.deepEqual(
+      workspaces.map((w) => ({ name: w.name, host: w.host ?? null, review: w.reviewCount, working: w.workingCount })),
+      [
+        { name: 'demo-bot', host: null, review: 1, working: 0 },
+        { name: 'demo-bot', host: 'studio-mac', review: 0, working: 1 }
+      ]
+    )
+
+    const rows = [
+      { id: 'folder:local-folder', name: 'demo-bot', project: 'Bots', hostId: 'local' },
+      { id: 'folder:remote-folder', name: 'demo-bot', project: 'Bots', hostId: 'runtime:studio-mac' }
+    ]
+    assert.equal(pickWorkspaceIdForSession(local, rows), 'folder:local-folder')
+    assert.equal(pickWorkspaceIdForSession(remote, rows), 'folder:remote-folder')
+    // A remote session must never resolve to a local same-named workspace.
+    assert.equal(
+      pickWorkspaceIdForSession({ ...remote, worktreeId: '' }, rows),
+      'folder:remote-folder'
+    )
+    assert.equal(
+      pickWorkspaceIdForSession(
+        { ...remote, worktreeId: 'folder:local-folder' },
+        rows
+      ),
+      'folder:remote-folder'
+    )
+    assert.equal(
+      pickWorkspaceIdForSession(
+        { ...remote, worktreeId: 'folder:local-folder' },
+        [{ id: 'folder:local-folder', name: 'demo-bot', project: 'Bots', hostId: 'local' }]
+      ),
+      null,
+      'an explicit other-host row must never be opened'
+    )
+    // Sessions without host info keep the legacy host-agnostic matching.
+    assert.equal(
+      pickWorkspaceIdForSession({ worktreeId: '', workspace: 'demo-bot', repo: 'Bots' }, rows),
+      'folder:local-folder'
+    )
+    // Paired bot home folders with no row on this host still open by folder:<id>.
+    assert.equal(
+      pickWorkspaceIdForSession({ ...remote, worktreeId: 'folder:paired-bot-home' }, [
+        { id: 'folder:unrelated', name: 'other', project: 'other', hostId: 'local' }
+      ]),
+      'folder:paired-bot-home'
+    )
+  })
+
+  test('parseSavedEnvironments derives stable runtime host ids and skips local/dupes', () => {    assert.deepEqual(
+      parseSavedEnvironments({
+        environments: [
+          { id: 'local-id', name: 'local' },
+          { id: '11111111-1111-4111-8111-111111111111', name: 'studio-mac' },
+          { name: 'win box' },
+          { id: '22222222-2222-4222-8222-222222222222', name: 'studio-mac' },
+          { name: '' }
+        ]
+      }),
+      [
+        {
+          id: '11111111-1111-4111-8111-111111111111',
+          name: 'studio-mac',
+          hostId: 'runtime:11111111-1111-4111-8111-111111111111'
+        },
+        { name: 'win box', hostId: 'runtime:win%20box' }
+      ]
+    )
+  })
+
+  test('Windows UIA focus script avoids EncodedCommand, runtime C# Add-Type, and internal CSS class selectors', () => {
+    assert.equal(/-EncodedCommand/i.test(WINDOWS_UIA_FOCUS_SCRIPT), false)
+    assert.equal(/Add-Type\s+@"/.test(WINDOWS_UIA_FOCUS_SCRIPT), false)
+    assert.equal(/Add-Type\s+-TypeDefinition/i.test(WINDOWS_UIA_FOCUS_SCRIPT), false)
+    assert.equal(/user32\.dll|DllImport|P\/Invoke/i.test(WINDOWS_UIA_FOCUS_SCRIPT), false)
+    assert.equal(/bg-pill-active-bg|h-pill|bot-chat|w-full group relative/i.test(WINDOWS_UIA_FOCUS_SCRIPT), false)
+    assert.match(WINDOWS_UIA_FOCUS_SCRIPT, /Add-Type -AssemblyName UIAutomationClient/)
+    assert.match(WINDOWS_UIA_FOCUS_SCRIPT, /WindowPattern/)
+    assert.match(WINDOWS_UIA_FOCUS_SCRIPT, /ControlType\.Button/)
+    assert.match(WINDOWS_UIA_FOCUS_SCRIPT, /关闭选项卡\|Close tab/)
   })
 })

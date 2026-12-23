@@ -2,7 +2,7 @@
 // working (进行中, including coordinators still waiting on live child workers/subagents)
 // -> review (待我审查, persistent intermediate state only after ALL background work finishes)
 // -> done (已完成, explicit manual sign-off).
-import type { LiveSession, RawAgentState, ReviewBucket, ReviewCard, WorkspaceOption } from './protocol'
+import type { LiveSession, RawAgentState, ReviewBucket, ReviewCard, ReviewOwnership, WorkspaceOption } from './protocol'
 
 export interface StoredSessionRecord {
   id: string
@@ -106,6 +106,22 @@ export function isWorkspaceHidden(workspaceName: string, hiddenWorkspaces: reado
   return hiddenWorkspaces.some((w) => w.trim().toLowerCase() === target)
 }
 
+/**
+ * Explicit ownership/source marker. Local sessions keep the existing local attribution logic;
+ * remote paired-environment sessions have no locally verifiable ownership evidence and are
+ * marked `remote-unverified` (fail-closed by default).
+ */
+export function sessionOwnership(session: Pick<LiveSession, 'ownership' | 'host' | 'id'>): ReviewOwnership {
+  if (session.ownership === 'local' || session.ownership === 'remote-unverified') return session.ownership
+  if (session.host || /^env:[^/]+\//i.test(session.id || '')) return 'remote-unverified'
+  return 'local'
+}
+
+/** True when a session comes from a paired host whose ownership cannot be verified locally. */
+export function isRemoteUnverified(session: Pick<LiveSession, 'ownership' | 'host' | 'id'>): boolean {
+  return sessionOwnership(session) === 'remote-unverified'
+}
+
 function hasReplyTextChanged(
   session: LiveSession,
   replyHash: string,
@@ -143,6 +159,11 @@ function hasNewerReply(
 export interface ReconcileOptions {
   now: number
   seedExistingDoneOnFirstRun: boolean
+  /**
+   * Whether remote-unverified sessions may enter the review queue. Defaults to false (fail-closed):
+   * they neither create new cards nor update completion baselines while hidden.
+   */
+  showRemoteUnverified?: boolean
 }
 
 export interface ReconcileResult {
@@ -367,6 +388,12 @@ export function reconcileSessions(
   for (const s of sessions) {
     liveIds.add(s.id)
     const old = prev.records[s.id]
+    // Fail-closed for remote paired-environment sessions: without explicit opt-in, an unverifiable
+    // remote session never creates or transitions a review record; any prior record is kept frozen.
+    if (isRemoteUnverified(s) && !options.showRemoteUnverified) {
+      if (old) nextRecords[s.id] = { ...old, lastSeenAt: options.now }
+      continue
+    }
     const replyHash = hashText(s.lastAssistantMessage)
     const activeChildren = s.activeChildCount ?? 0
     const { promptHash, humanPromptAt, pendingHumanTurn, agentDelegatedPromptHash, manualReopenAt, promptChanged } =
@@ -780,13 +807,26 @@ export function markCardWorking(
 export function buildCards(
   store: PersistedReviewStore,
   sessions: readonly LiveSession[],
-  hiddenWorkspaces: readonly string[]
-): { cards: ReviewCard[]; workspaces: WorkspaceOption[]; counts: { review: number; working: number; done: number } } {
+  hiddenWorkspaces: readonly string[],
+  options: { showRemoteUnverified?: boolean } = {}
+): {
+  cards: ReviewCard[]
+  workspaces: WorkspaceOption[]
+  counts: { review: number; working: number; done: number }
+  hiddenRemoteCount: number
+} {
   const cards: ReviewCard[] = []
   const wsMap = new Map<string, WorkspaceOption>()
+  const showRemoteUnverified = options.showRemoteUnverified === true
+  let hiddenRemoteCount = 0
 
   for (const s of sessions) {
     if (isWorkspaceHidden(s.workspace, hiddenWorkspaces)) continue
+    const ownership = sessionOwnership(s)
+    if (ownership === 'remote-unverified' && !showRemoteUnverified) {
+      hiddenRemoteCount += 1
+      continue
+    }
     const rec = store.records[s.id]
     const activeChildCount = s.activeChildCount ?? 0
     const bucket: ReviewBucket = rec
@@ -819,6 +859,7 @@ export function buildCards(
       paneKey: s.paneKey,
       title: displayTitle,
       ...(s.host ? { host: s.host } : {}),
+      ownership,
       ...(chatTitle ? { chatTitle } : {}),
       replyPreview: compactReply(s.lastAssistantMessage),
       updatedAt: s.updatedAt,
@@ -826,7 +867,9 @@ export function buildCards(
       completedAt: rec?.completedAt ?? null
     })
 
-    const ws = wsMap.get(s.workspace) ?? {
+    // Key by host + workspace so same-named workspaces on different hosts never collide.
+    const wsKey = `${s.host ?? 'local'}::${s.workspace}`
+    const ws = wsMap.get(wsKey) ?? {
       name: s.workspace,
       repo: s.repo,
       ...(s.host ? { host: s.host } : {}),
@@ -835,7 +878,7 @@ export function buildCards(
     }
     if (bucket === 'review') ws.reviewCount += 1
     if (bucket === 'working') ws.workingCount += 1
-    wsMap.set(s.workspace, ws)
+    wsMap.set(wsKey, ws)
   }
 
   cards.sort((a, b) => {
@@ -857,5 +900,5 @@ export function buildCards(
   const counts = { review: 0, working: 0, done: 0 }
   for (const c of cards) counts[c.bucket] += 1
 
-  return { cards, workspaces, counts }
+  return { cards, workspaces, counts, hiddenRemoteCount }
 }

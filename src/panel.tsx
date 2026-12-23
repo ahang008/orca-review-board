@@ -276,9 +276,12 @@ function ReviewCardView({
         <Text weight="semibold" truncate>
           {card.host ? `${card.title} · ${card.host}` : card.title}
         </Text>
-        <Badge tone={card.needsDecision ? 'danger' : 'warning'}>
-          {card.needsDecision ? '需你拍板' : '待审查'}
-        </Badge>
+        <Row gap="xs" align="center">
+          {card.ownership === 'remote-unverified' ? <Badge tone="warning">远程未验证</Badge> : null}
+          <Badge tone={card.needsDecision ? 'danger' : 'warning'}>
+            {card.needsDecision ? '需你拍板' : '待审查'}
+          </Badge>
+        </Row>
       </Row>
 
       <Row justify="between" align="center" gap="xs" wrap>
@@ -402,7 +405,10 @@ function WorkingCardView({ card }: { card: ReviewCard }) {
         <Text weight="medium" truncate>
           {card.host ? `${card.title} · ${card.host}` : card.title}
         </Text>
-        <Badge tone="accent">{statusLabel}</Badge>
+        <Row gap="xs" align="center">
+          {card.ownership === 'remote-unverified' ? <Badge tone="warning">远程未验证</Badge> : null}
+          <Badge tone="accent">{statusLabel}</Badge>
+        </Row>
       </Row>
       <Row justify="between" align="center" gap="xs" wrap>
         <Text size="xs" muted>
@@ -444,6 +450,7 @@ export default function Panel() {
       showCompleted: false,
       showLastReply: true,
       notifyOnReviewReady: false,
+      showRemoteUnverified: false,
       hiddenWorkspaces: []
     },
     counts: { review: 0, working: 0, done: 0 },
@@ -523,6 +530,20 @@ export default function Panel() {
       {data.error ? (
         <Callout tone="danger" title="同步受阻" icon="error">
           <Text size="xs">{data.error}</Text>
+        </Callout>
+      ) : null}
+
+      {data.hiddenRemoteCount && data.hiddenRemoteCount > 0 ? (
+        <Callout tone="info" icon="info">
+          <Text size="xs">
+            {`另有 ${data.hiddenRemoteCount} 条远程会话因来源无法在本地核验而默认隐藏；可在插件设置中开启「显示远程未验证会话」。`}
+          </Text>
+        </Callout>
+      ) : null}
+
+      {data.truncatedNotice ? (
+        <Callout tone="warning" icon="info">
+          <Text size="xs">{data.truncatedNotice}</Text>
         </Callout>
       ) : null}
 

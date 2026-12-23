@@ -102,6 +102,13 @@
         "default": true
       },
       {
+        "key": "showRemoteUnverified",
+        "title": "显示远程未验证会话",
+        "description": "来自配对远程环境的会话，其来源与归属无法在本机核验：默认关闭（fail-closed）时这些会话不会进入「待我审查」或「进行中」，也不会改变审查状态，只提示隐藏数量；开启后会显示并标注「远程未验证」，由你自行判断。",
+        "type": "boolean",
+        "default": false
+      },
+      {
         "key": "hiddenWorkspaces",
         "title": "忽略的工作区名称",
         "description": "不想在审查看板里跟踪的工作区名称，多个名称用英文逗号或中文逗号隔开（例如：归档项目, 临时草稿）。",

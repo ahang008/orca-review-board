@@ -17,6 +17,7 @@ function makeSnapshot(overrides: Partial<BoardSnapshot> = {}): BoardSnapshot {
       showCompleted: false,
       showLastReply: true,
       notifyOnReviewReady: false,
+      showRemoteUnverified: false,
       hiddenWorkspaces: []
     },
     counts: { review: 0, working: 0, done: 0 },
@@ -127,6 +128,7 @@ export default defineCheck({
             showCompleted: true,
             showLastReply: true,
             notifyOnReviewReady: false,
+            showRemoteUnverified: false,
             hiddenWorkspaces: []
           },
           cards: [

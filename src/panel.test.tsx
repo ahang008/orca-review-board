@@ -76,6 +76,7 @@ function sampleSnapshot(showCompleted = false): BoardSnapshot {
       showCompleted,
       showLastReply: true,
       notifyOnReviewReady: false,
+      showRemoteUnverified: false,
       hiddenWorkspaces: []
     },
     counts: { review: 1, working: 1, done: 1 },

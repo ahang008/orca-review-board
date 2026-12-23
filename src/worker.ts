@@ -3,6 +3,7 @@
 // - Reconciles live Orca sessions on agent/workspace events and light background polling
 // - Updates the Orca status bar badge and optionally sends desktop notifications
 // - Answers panel RPC requests for complete, reopen, open workspace, reply detail, and quick reply
+import { Buffer } from 'node:buffer'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   ActionResult,
@@ -10,6 +11,7 @@ import type {
   BoardSnapshot,
   FocusNotice,
   LiveSession,
+  ReviewCard,
   WorkspaceScopeSetting
 } from './protocol'
 import {
@@ -20,6 +22,7 @@ import {
   type OrcaCliAdapter,
   type OrcaCliHostBridge
 } from './orcaCli'
+import { cleanupUiaFocusScript } from './uiaFocus'
 import {
   buildCards,
   isWorkspaceHidden,
@@ -106,7 +109,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
   const cli =
     injectedAdapter ??
-    createOrcaCliAdapter({ log: (message) => orca.log(message), host: hostBridge })
+    createOrcaCliAdapter({
+      log: (message) => orca.log(message),
+      host: hostBridge,
+      onRemoteUpdated: () => {
+        if (disposed || isTestAdapter) return
+        // Background remote host refresh finished with new data: rebuild and push a snapshot without
+        // waiting on (or blocking) the serial queue for slow hosts.
+        scheduleRemotePush()
+      }
+    })
 
   let liveSessions: LiveSession[] = []
   let focusedWorkspace: string | null = null
@@ -135,6 +147,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         showCompleted: all.showCompleted === true,
         showLastReply: all.showLastReply !== false,
         notifyOnReviewReady: all.notifyOnReviewReady === true,
+        // Fail-closed default: remote-unverified sessions stay hidden unless explicitly opted in.
+        showRemoteUnverified: all.showRemoteUnverified === true,
         seedExistingDoneOnFirstRun: all.seedExistingDoneOnFirstRun !== false,
         hiddenWorkspaces: parseHiddenWorkspaces(all.hiddenWorkspaces)
       }
@@ -144,6 +158,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         showCompleted: false,
         showLastReply: true,
         notifyOnReviewReady: false,
+        showRemoteUnverified: false,
         seedExistingDoneOnFirstRun: true,
         hiddenWorkspaces: []
       }
@@ -199,9 +214,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  async function buildSnapshot(store: PersistedReviewStore, focusNotice?: FocusNotice): Promise<BoardSnapshot> {
-    const fullSettings = await readSettings()
-    const { cards, workspaces, counts } = buildCards(store, liveSessions, fullSettings.hiddenWorkspaces)
+  async function buildSnapshot(
+    store: PersistedReviewStore,
+    focusNotice?: FocusNotice,
+    fullSettingsOverride?: BoardSettingsView & { seedExistingDoneOnFirstRun: boolean }
+  ): Promise<BoardSnapshot> {
+    const fullSettings = fullSettingsOverride ?? (await readSettings())
+    const { cards, workspaces, counts, hiddenRemoteCount } = buildCards(
+      store,
+      liveSessions,
+      fullSettings.hiddenWorkspaces,
+      { showRemoteUnverified: fullSettings.showRemoteUnverified }
+    )
     return {
       cards,
       workspaces,
@@ -211,19 +235,68 @@ export default function activate(orca: OrcaWorkerApi): void {
         showCompleted: fullSettings.showCompleted,
         showLastReply: fullSettings.showLastReply,
         notifyOnReviewReady: fullSettings.notifyOnReviewReady,
+        showRemoteUnverified: fullSettings.showRemoteUnverified,
         hiddenWorkspaces: fullSettings.hiddenWorkspaces
       },
       counts,
       refreshedAt,
       error: lastError,
+      ...(hiddenRemoteCount > 0 ? { hiddenRemoteCount } : {}),
       ...(focusNotice ? { focusNotice } : {})
     }
+  }
+
+  /** Orca drops panel posts over 256 KiB; trim oversized snapshots instead of losing the update silently. */
+  const MAX_PANEL_POST_BYTES = 256 * 1024
+
+  function byteLengthOf(text: string): number {
+    return Buffer.byteLength(text)
+  }
+
+  /** Trims reply previews and then cards so a pushed snapshot stays under Orca's 256 KiB text cap. */
+  function fitSnapshotForPost(snapshot: BoardSnapshot): BoardSnapshot {
+    if (byteLengthOf(JSON.stringify(snapshot)) <= MAX_PANEL_POST_BYTES) return snapshot
+    const trimCards = (cards: ReviewCard[], previewLimit: number, maxCards: number): ReviewCard[] => {
+      const kept = cards.slice(0, maxCards)
+      return kept.map((card) => ({
+        ...card,
+        replyPreview:
+          card.replyPreview.length > previewLimit ? `${card.replyPreview.slice(0, previewLimit)}…` : card.replyPreview
+      }))
+    }
+    let notice = '快照内容过大，已裁剪回复摘要与部分卡片；请在面板中刷新或点「看全文」查看完整内容。'
+    let next: BoardSnapshot = { ...snapshot, cards: trimCards(snapshot.cards, 400, snapshot.cards.length), truncatedNotice: notice }
+    if (byteLengthOf(JSON.stringify(next)) <= MAX_PANEL_POST_BYTES) return next
+    // Keep the most important cards (review first, then working, then done) and shrink previews further.
+    const ordered = [...snapshot.cards].sort((a, b) => {
+      const rank = (c: ReviewCard): number => (c.bucket === 'review' ? 0 : c.bucket === 'working' ? 1 : 2)
+      return rank(a) - rank(b)
+    })
+    for (const maxCards of [Math.min(60, ordered.length), 30, 12, 4]) {
+      for (const previewLimit of [160, 60, 0]) {
+        next = {
+          ...snapshot,
+          cards: trimCards(ordered, previewLimit, maxCards),
+          truncatedNotice: `快照内容过大，仅保留前 ${Math.min(maxCards, ordered.length)} 张卡片（已裁剪回复摘要）。`
+        }
+        if (byteLengthOf(JSON.stringify(next)) <= MAX_PANEL_POST_BYTES) return next
+      }
+    }
+    notice = '快照内容过大，已省略卡片列表；请在面板中刷新查看。'
+    const minimal: BoardSnapshot = { ...snapshot, cards: [], truncatedNotice: notice }
+    return minimal
+  }
+
+  /** All `board.changed` pushes go through here so no snapshot is silently dropped by Orca's size limit. */
+  function postSnapshot(snapshot: BoardSnapshot): void {
+    if (disposed) return
+    orca.panels.post('board.changed', fitSnapshotForPost(snapshot))
   }
 
   async function publish(store: PersistedReviewStore): Promise<BoardSnapshot> {
     const snapshot = await buildSnapshot(store)
     await updateStatusBar(snapshot.counts)
-    orca.panels.post('board.changed', snapshot)
+    postSnapshot(snapshot)
     return snapshot
   }
 
@@ -243,15 +316,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     const prevStore = await loadStore()
     if (fetchFailed) {
       // Do not reconcile, mutate storage, or bump refreshedAt when CLI listing fails.
-      const snapshot = await buildSnapshot(prevStore)
-      if (push) orca.panels.post('board.changed', snapshot)
+      const snapshot = await buildSnapshot(prevStore, undefined, fullSettings)
+      if (push) postSnapshot(snapshot)
       return snapshot
     }
 
     const now = Date.now()
     const { store: nextStore, newlyInReview } = reconcileSessions(prevStore, liveSessions, {
       now,
-      seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun
+      seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun,
+      showRemoteUnverified: fullSettings.showRemoteUnverified
     })
     refreshedAt = now
     await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
@@ -279,10 +353,57 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    const snapshot = await buildSnapshot(nextStore)
+    const snapshot = await buildSnapshot(nextStore, undefined, fullSettings)
     await updateStatusBar(snapshot.counts)
-    if (push) orca.panels.post('board.changed', snapshot)
+    if (push) postSnapshot(snapshot)
     return snapshot
+  }
+
+  /** Re-push a fresh snapshot after a background remote-host cache update (debounced, no serial queue hold). */
+  let remotePushTimer: ReturnType<typeof setTimeout> | null = null
+
+  /** Reads local + last cached remote sessions from the adapter cache when available (no extra CLI spawn). */
+  function cachedSessionsSnapshot(): LiveSession[] | null {
+    const cache = cli.getCachedSessions?.()
+    if (!cache) return null
+    const out: LiveSession[] = [...cache.local]
+    for (const name of cache.remoteEnvNames) {
+      const snap = cache.remotes[name]
+      if (snap) out.push(...snap.sessions)
+    }
+    for (const [name, snap] of Object.entries(cache.remotes)) {
+      if (!cache.remoteEnvNames.includes(name)) out.push(...snap.sessions)
+    }
+    return out
+  }
+
+  function scheduleRemotePush(): void {
+    if (disposed) return
+    if (remotePushTimer) clearTimeout(remotePushTimer)
+    remotePushTimer = setTimeout(() => {
+      remotePushTimer = null
+      if (disposed) return
+      void serial(async () => {
+        const cached = cachedSessionsSnapshot()
+        if (!cached) return
+        liveSessions = cached
+        const prevStore = await loadStore()
+        const fullSettings = await readSettings()
+        const now = Date.now()
+        const { store: nextStore } = reconcileSessions(prevStore, liveSessions, {
+          now,
+          seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun,
+          showRemoteUnverified: fullSettings.showRemoteUnverified
+        })
+        refreshedAt = now
+        await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+        const snapshot = await buildSnapshot(nextStore, undefined, fullSettings)
+        await updateStatusBar(snapshot.counts)
+        postSnapshot(snapshot)
+      }).catch((err) => {
+        orca.log(`remote snapshot push failed: ${(err as Error).message}`)
+      })
+    }, 150)
   }
 
   function enqueueCoalescedRefresh(): void {
@@ -406,7 +527,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       try {
         const snapshot = await buildSnapshot(await loadStore(), notice)
-        orca.panels.post('board.changed', snapshot)
+        postSnapshot(snapshot)
       } catch (err) {
         orca.log(`remote focus notice post failed: ${(err as Error).message}`)
       }
@@ -541,7 +662,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     disposed = true
     focusRunSeq += 1
     if (debounceTimer) clearTimeout(debounceTimer)
+    if (remotePushTimer) clearTimeout(remotePushTimer)
     if (pollTimer) clearInterval(pollTimer)
+    cleanupUiaFocusScript()
     subAgent.dispose()
     subWs.dispose()
     subSettings.dispose()

@@ -297,7 +297,7 @@ test('card.open returns immediately for remote sessions, runs focus in the backg
     }
   })
 
-  const worker = await mountWorker(workerModule, { host: mockHost() })
+  const worker = await mountWorker(workerModule, { host: mockHost({ settings: { showRemoteUnverified: true } }) })
   await worker.request('board.get', { refresh: true })
   const started = Date.now()
   const res = await worker.request('card.open', { id: 'env:studio-mac/remote-hang' })
@@ -357,7 +357,7 @@ test('a hanging background remote focus is reported as timed out without blockin
   })
   workerModule.__setBackgroundFocusTimeoutForTests(150)
 
-  const worker = await mountWorker(workerModule, { host: mockHost() })
+  const worker = await mountWorker(workerModule, { host: mockHost({ settings: { showRemoteUnverified: true } }) })
   await worker.request('board.get', { refresh: true })
   const res = await worker.request('card.open', { id: 'env:studio-mac/remote-hang' })
   assert.equal(res.ok, true)
@@ -492,6 +492,164 @@ test('local card.open only tries the primary chat title once and avoids looping 
   assert.equal(res.ok, true)
   assert.equal(tabAttempts, 1)
   assert.ok(worker.logs.some((line) => line.includes('focusNativeChatTab failed')))
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('remote-unverified sessions stay hidden and counted by default, and appear badged on explicit opt-in', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'local-1',
+        kind: 'chat',
+        agent: 'dsh',
+        rawState: 'done',
+        worktreeId: 'wt-local',
+        workspace: '前端改版',
+        repo: 'web-client',
+        paneKey: 'p-local',
+        title: '本地会话',
+        lastAssistantMessage: '本地回复。',
+        updatedAt: 8000
+      },
+      {
+        id: 'env:studio-mac/remote-1',
+        kind: 'chat',
+        agent: 'dsh',
+        rawState: 'waiting',
+        worktreeId: 'folder:remote-folder',
+        workspace: 'demo-bot',
+        repo: 'Bots',
+        paneKey: 'p-remote',
+        title: 'demo-bot',
+        host: 'studio-mac',
+        hostId: 'runtime:demo-env-id',
+        ownership: 'remote-unverified',
+        lastAssistantMessage: '远端等你确认。',
+        updatedAt: 9000
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+
+  const defaultWorker = await mountWorker(workerModule, { host: mockHost() })
+  const hiddenSnap = await defaultWorker.request('board.get', { refresh: true })
+  assert.deepEqual(hiddenSnap.cards.map((c) => c.id), ['local-1'])
+  assert.equal(hiddenSnap.hiddenRemoteCount, 1)
+  assert.equal(hiddenSnap.settings.showRemoteUnverified, false)
+  await defaultWorker.deactivate()
+
+  const optInWorker = await mountWorker(workerModule, {
+    host: mockHost({ settings: { showRemoteUnverified: true } })
+  })
+  const shownSnap = await optInWorker.request('board.get', { refresh: true })
+  assert.equal(shownSnap.hiddenRemoteCount, undefined)
+  assert.equal(shownSnap.settings.showRemoteUnverified, true)
+  const remoteCard = shownSnap.cards.find((c) => c.id === 'env:studio-mac/remote-1')
+  assert.equal(remoteCard?.ownership, 'remote-unverified')
+  assert.equal(remoteCard?.host, 'studio-mac')
+  assert.equal(remoteCard?.bucket, 'review')
+  assert.equal(remoteCard?.needsDecision, true)
+  assert.equal(shownSnap.cards.find((c) => c.id === 'local-1')?.ownership, 'local')
+  assert.deepEqual(optInWorker.refusals, [])
+  await optInWorker.deactivate()
+})
+
+test('oversized board.changed posts are trimmed with a visible notice instead of being silently dropped', async () => {
+  const sessions: LiveSession[] = []
+  for (let i = 0; i < 1400; i += 1) {
+    sessions.push({
+      id: `bulk-${i}`,
+      kind: 'chat',
+      agent: 'dsh',
+      rawState: i % 2 === 0 ? 'done' : 'working',
+      worktreeId: `wt-${i}`,
+      workspace: `workspace-${i % 7}`,
+      repo: 'bulk-repo',
+      paneKey: `pane-${i}`,
+      title: `批量会话 ${i}`,
+      lastAssistantMessage: '这是一段用于撑大快照体积的回复摘要，包含中文字符以便触发字节上限检查。'.repeat(2),
+      updatedAt: 1000 + i
+    })
+  }
+  const sessionsRef = { list: sessions }
+  workerModule.__setCliAdapterForTests(makeMockCli(sessionsRef))
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+
+  const snap = await worker.request('board.get', { refresh: true })
+  assert.ok(snap.cards.length > 100, 'request snapshots may still return the full card list')
+
+  // Trigger a push (publish path) with the same oversized data and verify the pushed payload is capped/trimmed.
+  await worker.request('card.complete', { id: snap.cards[0].id })
+  assert.ok(worker.posts.length >= 1, 'expected a board.changed push')
+  const pushed = worker.posts[worker.posts.length - 1].payload as {
+    cards: unknown[]
+    truncatedNotice?: string
+    counts: { review: number; working: number; done: number }
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(pushed))
+  assert.ok(bytes <= 256 * 1024, `pushed snapshot must stay under 256 KiB, was ${bytes}`)
+  assert.ok(pushed.truncatedNotice && pushed.truncatedNotice.length > 0)
+  assert.ok(Array.isArray(pushed.cards))
+  assert.ok(pushed.counts && typeof pushed.counts.review === 'number')
+
+  await worker.deactivate()
+})
+
+test('slow remote host polling does not block local board actions', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'local-fast',
+        kind: 'chat',
+        agent: 'dsh',
+        rawState: 'working',
+        worktreeId: 'wt-local',
+        workspace: '前端改版',
+        repo: 'web-client',
+        paneKey: 'p-local',
+        title: '本地快速会话',
+        lastAssistantMessage: '',
+        updatedAt: 1000
+      }
+    ]
+  }
+  const baseCli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests({
+    ...baseCli,
+    // Simulates an adapter whose background remote poll is still pending; listSessions returns local sessions
+    // immediately and getCachedSessions exposes the local cache without waiting on the slow host.
+    getCachedSessions() {
+      return {
+        local: [...sessionsRef.list],
+        localBotChatTitles: new Map(),
+        localBotTitleRefreshAt: 0,
+        remotes: {},
+        remoteEnvNames: ['studio-mac'],
+        fetchedAt: Date.now(),
+        remoteGeneration: 0
+      }
+    },
+    async refreshRemoteHosts() {
+      // Never resolves: simulates a paired host whose poll is still pending without leaving a timer alive.
+      await new Promise<void>(() => {})
+      return { changed: false }
+    },
+    isRemoteRefreshInFlight() {
+      return true
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  const started = Date.now()
+  const snap = await worker.request('board.get', { refresh: true })
+  const elapsed = Date.now() - started
+  assert.equal(snap.cards.length, 1)
+  assert.ok(elapsed < 2000, `board.get should not wait on slow remote hosts, took ${elapsed}ms`)
+
+  const reply = await worker.request('card.reply', { id: 'local-fast', text: '继续' })
+  assert.equal(reply.ok, true)
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })

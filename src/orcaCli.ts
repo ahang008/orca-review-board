@@ -40,6 +40,10 @@ export interface OrcaCliAdapterOptions {
   tabFocusBudgetMs?: number
   /** Injectable fast UIA focus runner for tests; defaults to the Windows PowerShell UIA script. */
   runUiaFocus?: UiaFocusRunner
+  /** Per-host remote polling timeouts/backoff/cache policy (see `HostPollPolicy`). */
+  hostPoll?: HostPollPolicy
+  /** Called when a background remote-host refresh produced new cached data (worker schedules a snapshot push). */
+  onRemoteUpdated?: () => void
 }
 
 export interface HostWorkspaceRow {
@@ -51,6 +55,13 @@ export interface HostWorkspaceRow {
   hostId?: string | null
 }
 
+/** Remote environment metadata returned by `orca environment list --json`. */
+export interface SavedEnvironment {
+  name: string
+  id?: string
+  hostId: string
+}
+
 /** Thin wrapper around `orca.host.call('workspace.list' | 'workspace.open')` injected by the worker. */
 export interface OrcaCliHostBridge {
   listWorkspaces(): Promise<HostWorkspaceRow[]>
@@ -59,6 +70,16 @@ export interface OrcaCliHostBridge {
 
 export interface OrcaCliAdapter {
   listSessions(): Promise<LiveSession[]>
+  /** Latest per-environment session cache gathered by `listSessions()`; lets callers merge without blocking on slow hosts. */
+  getCachedSessions?(): SessionListCache
+  /**
+   * Polls saved remote environments off the hot path (bounded by the per-host timeout/backoff policy).
+   * `listSessions()` triggers a non-forced background refresh; callers may await a forced or cached refresh
+   * to learn whether new remote data arrived.
+   */
+  refreshRemoteHosts?(force?: boolean): Promise<{ changed: boolean }>
+  /** True while any remote host poll is still in flight. */
+  isRemoteRefreshInFlight?(): boolean
   focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
   focusBotChat(
     botName: string,
@@ -73,6 +94,50 @@ export interface OrcaCliAdapter {
   sendReply(session: LiveSession, text: string): Promise<{ ok: boolean; message?: string }>
   readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }>
 }
+
+export interface SessionListCache {
+  local: LiveSession[]
+  /** Enriched bot chat titles for local sessions, persisted across polls. */
+  localBotChatTitles: Map<string, string>
+  localBotTitleRefreshAt: number
+  remotes: Record<string, RemoteHostSnapshot>
+  /** Remote environment names that were last known (so hosts failing on a poll keep their cached sessions visible). */
+  remoteEnvNames: string[]
+  fetchedAt: number
+  /**
+   * Monotonic counter bumped whenever a remote poll changes the cached remote sessions; lets callers detect
+   * new remote data without diffing full session arrays.
+   */
+  remoteGeneration: number
+}
+
+export interface RemoteHostSnapshot {
+  sessions: LiveSession[]
+  /** Epoch ms of the last successful poll. */
+  fetchedAt: number
+  /** Epoch ms before which this host must not be polled again (timeout/offline backoff). */
+  retryAfter: number
+  consecutiveFailures: number
+  lastError?: string
+  botChatTitles: Map<string, string>
+  /** Epoch ms of the last bot chat title refresh for this host. */
+  botTitleRefreshAt: number
+}
+
+export interface HostPollPolicy {
+  /** Max time one remote host fetch may take before being treated as failed/timed out. */
+  timeoutMs?: number
+  /** Base backoff after a failed fetch; multiplied by failure count (capped). */
+  backoffBaseMs?: number
+  maxBackoffMs?: number
+  /** Bot chat title cache TTL (one `bot chats --all` per bot per TTL). */
+  botTitleTtlMs?: number
+}
+
+const DEFAULT_REMOTE_TIMEOUT_MS = 8_000
+const DEFAULT_BACKOFF_BASE_MS = 5_000
+const DEFAULT_MAX_BACKOFF_MS = 120_000
+const DEFAULT_BOT_TITLE_TTL_MS = 60_000
 
 const ORCA_BUNDLE_ID = 'com.stablyai.orca'
 /** Total budget for one "去查看" (focusSession) call; remote focus runs in the background so this can be generous. */
@@ -108,11 +173,31 @@ export function pickOrcaComputerApp(
  * (including paired bots whose folder is not in this window's workspace.list) can be opened by `folder:<id>`.
  */
 export function pickWorkspaceIdForSession(
-  session: Pick<LiveSession, 'worktreeId' | 'workspace' | 'repo'>,
+  session: Pick<LiveSession, 'worktreeId' | 'workspace' | 'repo'> & { hostId?: string | null; host?: string | null },
   workspaces: HostWorkspaceRow[]
 ): string | null {
   const wt = (session.worktreeId || '').trim()
-  const rows = workspaces.filter((w): w is HostWorkspaceRow => Boolean(w && w.id))
+  const allRows = workspaces.filter((w): w is HostWorkspaceRow => Boolean(w && w.id))
+  const rows = [...allRows]
+  // Host check when the session names a host: a workspace explicitly owned by another host must never be
+  // opened. Rows without a `hostId` are legacy/unknown and only used when no same-host row exists.
+  const sessionHost = (session.hostId || '').trim() || (session.host ? `runtime:${session.host}` : '')
+  let otherHostRowsOnly = false
+  if (sessionHost) {
+    const matchesHost = (w: HostWorkspaceRow): boolean => {
+      const rowHost = (w.hostId || '').trim()
+      if (!rowHost) return false
+      return rowHost === sessionHost || Boolean(session.host && rowHost === session.host)
+    }
+    const explicit = rows.filter(matchesHost)
+    const unknownHost = rows.filter((w) => !(w.hostId || '').trim())
+    // Prefer rows explicitly on the session's host; rows without hostId are legacy/unknown rows that
+    // must not be mistaken for another host's row. A folder: id can still be opened directly below.
+    const sameHost = explicit.length > 0 ? explicit : unknownHost
+    if (sameHost.length === 0 && allRows.length > 0) otherHostRowsOnly = true
+    rows.length = 0
+    rows.push(...sameHost)
+  }
   if (wt) {
     const candidates = [wt]
     if (wt.startsWith('folder:')) {
@@ -131,7 +216,12 @@ export function pickWorkspaceIdForSession(
   if (byProject) return byProject.id
   const byName = rows.find((w) => w.name === session.workspace)
   if (byName) return byName.id
-  if (wt.startsWith('folder:')) return wt
+  if (wt.startsWith('folder:')) {
+    // Never open a folder id that an explicit other-host row owns; otherwise keep the bot-home fallback
+    // (paired hosts whose folder is not listed in this window's workspace.list still open by `folder:<id>`).
+    if (otherHostRowsOnly && allRows.some((w) => w.id === wt)) return null
+    return wt
+  }
   return null
 }
 
@@ -493,6 +583,7 @@ type RawPsWorktree = {
   repo?: string | null
   bot?: string | null
   displayName?: string | null
+  hostId?: string | null
   agents?: RawPsAgent[]
 }
 
@@ -666,6 +757,20 @@ export function parseRemoteEnvironmentNames(raw: unknown): string[] {
     names.push(name)
   }
   return names
+}
+
+/** Saved remote environments (name + stable host id `runtime:<environmentId>`). */
+export function parseSavedEnvironments(raw: unknown): SavedEnvironment[] {
+  const list = (raw as { environments?: { id?: string | null; name?: string | null }[] } | null)?.environments ?? []
+  const out: SavedEnvironment[] = []
+  for (const env of list) {
+    const name = (env?.name || '').trim()
+    if (!name || name.toLowerCase() === 'local') continue
+    if (out.some((existing) => existing.name === name)) continue
+    const id = (env?.id || '').trim()
+    out.push({ name, ...(id ? { id } : {}), hostId: id ? `runtime:${encodeURIComponent(id)}` : `runtime:${encodeURIComponent(name)}` })
+  }
+  return out
 }
 
 export type RawBotChatRow = {
@@ -1660,7 +1765,8 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
 
   function buildSessionsFromList(
     listRes: { ok: boolean; result?: unknown },
-    envName?: string
+    envName?: string,
+    envHostId?: string
   ): LiveSession[] {
     const rows = ((listRes.result as { agents?: RawAgentRow[] } | null)?.agents ?? []) as RawAgentRow[]
     const sessions: LiveSession[] = []
@@ -1682,7 +1788,7 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
         updatedAt,
         activeChildCount: 0,
         hasLiveParent: false,
-        ...(remote ? { host: envName } : {})
+        ...(remote ? { host: envName, hostId: envHostId, ownership: 'remote-unverified' as const } : { ownership: 'local' as const })
       })
     }
     return sessions
@@ -1718,21 +1824,35 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
     )
   }
 
+  /** Per-host bot chat title cache (one `bot chats --all` per bot per TTL). */
+  const botTitleTtlMs = Math.max(0, options?.hostPoll?.botTitleTtlMs ?? DEFAULT_BOT_TITLE_TTL_MS)
+
   /** Fetches real chat titles for every bot in an environment (one `bot chats --all` call per bot, parallel). */
   async function attachBotChatTitles(
     envName: string | undefined,
     sessions: LiveSession[],
     meta: EnvMeta,
     botList: readonly RawBotListRow[],
-    knownBotNames: readonly string[] = []
-  ): Promise<LiveSession[]> {
+    knownBotNames: readonly string[] = [],
+    titleCache?: Map<string, string>,
+    lastRefreshAt = 0
+  ): Promise<{ sessions: LiveSession[]; refreshed: boolean }> {
+    const applyCachedTitles = (list: LiveSession[]): LiveSession[] => {
+      if (!titleCache || titleCache.size === 0) return list
+      return list.map((s) => {
+        const chatTitle = titleCache.get(s.id)
+        return chatTitle && !s.chatTitle ? { ...s, chatTitle } : s
+      })
+    }
+    const cacheFresh = Boolean(titleCache && titleCache.size > 0 && Date.now() - lastRefreshAt < botTitleTtlMs)
+    if (cacheFresh) return { sessions: applyCachedTitles(sessions), refreshed: false }
     const botNames = collectBotNamesForEnv(envName, sessions, meta, botList)
     for (const name of knownBotNames) {
       if (name && !botNames.some((existing) => existing.toLowerCase() === name.toLowerCase())) {
         botNames.push(name)
       }
     }
-    if (botNames.length === 0) return sessions
+    if (botNames.length === 0) return { sessions: applyCachedTitles(sessions), refreshed: false }
     const results = await Promise.all(
       botNames.map(async (botName) => {
         const res = await callJson(
@@ -1748,102 +1868,252 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
         return { botName, chats }
       })
     )
+    if (titleCache) {
+      for (const { chats } of results) {
+        if (chats.length === 0) continue
+        for (const [id, title] of buildBotChatTitleMap(chats, envName)) titleCache.set(id, title)
+      }
+    }
     let next = sessions
     for (const { chats } of results) {
       if (chats.length === 0) continue
       next = applyBotChatTitles(next, chats, envName)
     }
-    return next
+    return { sessions: applyCachedTitles(next), refreshed: true }
   }
 
-  return {
-    async listSessions(): Promise<LiveSession[]> {
-      const [localData, envRes, botListRes] = await Promise.all([
-        fetchEnvironmentData(),
-        callJson(['environment', 'list', '--json']),
-        callJson(['bot', 'list', '--json'])
+  const remoteTimeoutMs = Math.max(100, options?.hostPoll?.timeoutMs ?? DEFAULT_REMOTE_TIMEOUT_MS)
+  const backoffBaseMs = Math.max(0, options?.hostPoll?.backoffBaseMs ?? DEFAULT_BACKOFF_BASE_MS)
+  const maxBackoffMs = Math.max(backoffBaseMs, options?.hostPoll?.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS)
+
+  /** Latest per-host cache; `listSessions()` only ever waits for the local host. */
+  const sessionCache: SessionListCache = {
+    local: [],
+    localBotChatTitles: new Map<string, string>(),
+    localBotTitleRefreshAt: 0,
+    remotes: {},
+    remoteEnvNames: [],
+    fetchedAt: 0,
+    remoteGeneration: 0
+  }
+  const remotePollInFlight = new Map<string, Promise<void>>()
+
+  const fetchBotList = async (): Promise<RawBotListRow[]> => {
+    const res = await callJson(['bot', 'list', '--json'])
+    return res.ok ? (((res.result as { bots?: RawBotListRow[] } | null)?.bots ?? []) as RawBotListRow[]) : []
+  }
+
+  const fetchEnvironmentDataWithin = (
+    envName: string | undefined,
+    timeoutMs: number
+  ): Promise<Awaited<ReturnType<typeof fetchEnvironmentData>>> => {
+    const t = Math.max(50, timeoutMs)
+    return Promise.all([
+      runJsonWithin(withEnvironment(['agent', 'list', '--json'], envName), t),
+      runJsonWithin(withEnvironment(['worktree', 'ps', '--limit', '200', '--json'], envName), t),
+      runJsonWithin(withEnvironment(['orchestration', 'inbox', '--limit', '100', '--full', '--json'], envName), t),
+      runJsonWithin(withEnvironment(['orchestration', 'worker-list', '--limit', '100', '--full', '--json'], envName), t),
+      runJsonWithin(withEnvironment(['orchestration', 'run-list', '--full', '--json'], envName), t)
+    ]).then(([listRes, psRes, inboxRes, workersRes, runsRes]) => ({
+      listRes,
+      psRes,
+      inboxRes,
+      workersRes,
+      runsRes
+    }))
+  }
+
+  /** Fetches one remote host's sessions (bounded by `remoteTimeoutMs` per CLI call); rejects when the host fails. */
+  const runRemoteHostFetch = async (
+    env: SavedEnvironment,
+    titleCache: Map<string, string>,
+    lastTitleRefreshAt: number
+  ): Promise<{ sessions: LiveSession[]; botTitleRefreshAt: number }> => {
+    const [data, botListRes] = await Promise.all([
+      fetchEnvironmentDataWithin(env.name, remoteTimeoutMs),
+      runJsonWithin(withEnvironment(['bot', 'list', '--json'], env.name), remoteTimeoutMs)
+    ])
+    if (!data.listRes.ok) throw new Error(data.listRes.error || '读取远程对话列表失败')
+    if (!data.psRes.ok) throw new Error(data.psRes.error || '读取远程后台子任务状态失败')
+    const botList = botListRes.ok
+      ? (((botListRes.result as { bots?: RawBotListRow[] } | null)?.bots ?? []) as RawBotListRow[])
+      : []
+    const sessions = buildSessionsFromList(data.listRes, env.name, env.hostId)
+    const meta = collectMeta(data)
+    const nowMs = Date.now()
+    const enriched = enrichOne(env.name, sessions, meta, nowMs)
+    const titled = await attachBotChatTitles(
+      env.name,
+      enriched,
+      meta,
+      botList,
+      [...titleCache.keys()],
+      titleCache,
+      lastTitleRefreshAt
+    )
+    return {
+      sessions: titled.sessions,
+      botTitleRefreshAt: titled.refreshed ? nowMs : lastTitleRefreshAt
+    }
+  }
+
+  /**
+   * Polls one remote host in the background with timeout/backoff. Never rejects; failures keep the last
+   * good snapshot and set `retryAfter` so the next poll skips the host until its backoff expires.
+   */
+  const pollRemoteHost = (env: SavedEnvironment, force = false): Promise<void> => {
+    const existing = sessionCache.remotes[env.name]
+    const now = Date.now()
+    if (!force && existing && now < existing.retryAfter) return Promise.resolve()
+    const active = remotePollInFlight.get(env.name)
+    if (active) return active
+    const task = (async () => {
+      const previous = sessionCache.remotes[env.name]
+      const titleCache = previous?.botChatTitles ?? new Map<string, string>()
+      const lastTitleRefreshAt = previous?.botTitleRefreshAt ?? 0
+      try {
+        const fetched = await runRemoteHostFetch(env, titleCache, lastTitleRefreshAt)
+        sessionCache.remotes[env.name] = {
+          sessions: fetched.sessions.map((s) => ({
+            ...s,
+            host: env.name,
+            hostId: env.hostId,
+            ownership: 'remote-unverified' as const
+          })),
+          fetchedAt: Date.now(),
+          retryAfter: 0,
+          consecutiveFailures: 0,
+          botChatTitles: titleCache,
+          botTitleRefreshAt: fetched.botTitleRefreshAt
+        }
+      } catch (err) {
+        const failures = (previous?.consecutiveFailures ?? 0) + 1
+        const delay = Math.min(maxBackoffMs, backoffBaseMs * Math.max(1, failures))
+        const message = (err as Error).message || 'unknown error'
+        log(`remote environment ${env.name} poll failed (${failures}): ${message}`)
+        sessionCache.remotes[env.name] = {
+          sessions: previous?.sessions ?? [],
+          fetchedAt: previous?.fetchedAt ?? 0,
+          retryAfter: Date.now() + delay,
+          consecutiveFailures: failures,
+          lastError: message,
+          botChatTitles: titleCache,
+          botTitleRefreshAt: lastTitleRefreshAt
+        }
+      }
+    })()
+    remotePollInFlight.set(env.name, task)
+    void task.finally(() => {
+      if (remotePollInFlight.get(env.name) === task) remotePollInFlight.delete(env.name)
+    })
+    return task
+  }
+
+  /** Remote sessions from the last good cache, in saved-environment order. */
+  const cachedRemoteSessions = (): LiveSession[] => {
+    const out: LiveSession[] = []
+    const seen = new Set<string>()
+    const push = (name: string): void => {
+      const snap = sessionCache.remotes[name]
+      if (!snap) return
+      for (const s of snap.sessions) {
+        if (seen.has(s.id)) continue
+        seen.add(s.id)
+        out.push(s)
+      }
+    }
+    for (const name of sessionCache.remoteEnvNames) push(name)
+    for (const name of Object.keys(sessionCache.remotes)) push(name)
+    return out
+  }
+
+  const readLocalCache = (): SessionListCache => ({
+    local: [...sessionCache.local],
+    localBotChatTitles: new Map(sessionCache.localBotChatTitles),
+    localBotTitleRefreshAt: sessionCache.localBotTitleRefreshAt,
+    remotes: Object.fromEntries(
+      Object.entries(sessionCache.remotes).map(([name, snap]) => [
+        name,
+        { ...snap, sessions: [...snap.sessions], botChatTitles: new Map(snap.botChatTitles) }
       ])
+    ),
+    remoteEnvNames: [...sessionCache.remoteEnvNames],
+    fetchedAt: sessionCache.fetchedAt,
+    remoteGeneration: sessionCache.remoteGeneration
+  })
+
+  /** Signature of the cached remote session data; fetchedAt/backoff changes alone do not count as a change. */
+  /** Signature of the cached remote session data; fetchedAt/backoff changes alone do not count as a change. */
+  const remoteSignature = (): string =>
+    JSON.stringify(
+      Object.entries(sessionCache.remotes)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([name, snap]) => [
+          name,
+          snap.sessions.map((s) => [
+            s.id,
+            s.rawState,
+            s.updatedAt,
+            s.title,
+            s.chatTitle ?? '',
+            s.lastAssistantMessage,
+            s.activeChildCount ?? 0
+          ])
+        ])
+    )
+
+  const refreshRemoteHosts = async (force = false): Promise<{ changed: boolean }> => {
+    const envRes = await runJsonWithin(['environment', 'list', '--json'], remoteTimeoutMs)
+    if (!envRes.ok) {
+      log(`environment list failed: ${envRes.error || 'unknown error'}`)
+      return { changed: false }
+    }
+    const saved = parseSavedEnvironments(envRes.result)
+    const before = remoteSignature()
+    sessionCache.remoteEnvNames = saved.map((env) => env.name)
+    for (const name of Object.keys(sessionCache.remotes)) {
+      if (!saved.some((env) => env.name === name)) delete sessionCache.remotes[name]
+    }
+    await Promise.all(saved.map((env) => pollRemoteHost(env, force)))
+    const after = remoteSignature()
+    const changed = before !== after
+    if (changed) sessionCache.remoteGeneration += 1
+    return { changed }
+  }
+
+  const adapter: OrcaCliAdapter = {
+    getCachedSessions(): SessionListCache {
+      return readLocalCache()
+    },
+    async refreshRemoteHosts(force = false): Promise<{ changed: boolean }> {
+      return refreshRemoteHosts(force)
+    },
+
+    isRemoteRefreshInFlight(): boolean {
+      return remotePollInFlight.size > 0
+    },
+
+    async listSessions(): Promise<LiveSession[]> {
+      const [localData, localBotList] = await Promise.all([fetchEnvironmentData(), fetchBotList()])
       if (!localData.listRes.ok) throw new Error(localData.listRes.error || '读取对话列表失败')
       if (!localData.psRes.ok) throw new Error(localData.psRes.error || '读取后台子任务状态失败')
 
       const localSessions = buildSessionsFromList(localData.listRes)
       const localMeta = collectMeta(localData)
-      const localBotList = botListRes.ok
-        ? (((botListRes.result as { bots?: RawBotListRow[] } | null)?.bots ?? []) as RawBotListRow[])
-        : []
 
-      // Saved remote environments are queried in parallel; any failure is logged and skipped without affecting the rest.
-      let remoteEnvNames: string[] = []
-      if (envRes.ok) {
-        remoteEnvNames = parseRemoteEnvironmentNames(envRes.result)
-      } else {
-        log(`environment list failed: ${envRes.error || 'unknown error'}`)
-      }
-
-      const remoteEntries: {
-        envName: string
-        sessions: LiveSession[]
-        meta: EnvMeta
-        botList: RawBotListRow[]
-      }[] = []
-      const remoteResults = await Promise.all(
-        remoteEnvNames.map(async (envName) => {
-          try {
-            const [data, remoteBotListRes] = await Promise.all([
-              fetchEnvironmentData(envName),
-              callJson(withEnvironment(['bot', 'list', '--json'], envName))
-            ])
-            if (!data.listRes.ok) {
-              throw new Error(data.listRes.error || '读取远程对话列表失败')
-            }
-            if (!data.psRes.ok) {
-              throw new Error(data.psRes.error || '读取远程后台子任务状态失败')
-            }
-            const botList = remoteBotListRes.ok
-              ? (((remoteBotListRes.result as { bots?: RawBotListRow[] } | null)?.bots ?? []) as RawBotListRow[])
-              : []
-            return {
-              envName,
-              sessions: buildSessionsFromList(data.listRes, envName),
-              meta: collectMeta(data),
-              botList
-            }
-          } catch (err) {
-            log(`remote environment ${envName} skipped: ${(err as Error).message || 'unknown error'}`)
-            return null
-          }
-        })
-      )
-      for (const entry of remoteResults) {
-        if (entry) remoteEntries.push(entry)
-      }
-
-      const allSessions: LiveSession[] = [...localSessions]
-      for (const entry of remoteEntries) allSessions.push(...entry.sessions)
-
-      // Prune stale cache entries for closed sessions.
-      const liveIds = new Set<string>()
-      for (const s of allSessions) liveIds.add(s.id)
+      // Prune stale cache entries for closed local sessions.
+      const liveLocalIds = new Set<string>()
+      for (const s of localSessions) liveLocalIds.add(s.id)
       for (const cachedId of launchPromptCache.keys()) {
-        if (!liveIds.has(cachedId)) launchPromptCache.delete(cachedId)
+        if (!liveLocalIds.has(cachedId)) launchPromptCache.delete(cachedId)
       }
 
-      // Each environment is enriched separately with its own worktrees/inbox/workers/runs so hosts never mix.
+      // Local enrichment runs on every poll (fast); launch prompt probing is best-effort within the same poll.
       const nowMs = Date.now()
       const localEnriched = enrichOne(undefined, localSessions, localMeta, nowMs)
-      const remoteEnriched = new Map<string, LiveSession[]>()
-      for (const entry of remoteEntries) {
-        remoteEnriched.set(entry.envName, enrichOne(entry.envName, entry.sessions, entry.meta, nowMs))
-      }
-      const initialEnriched: LiveSession[] = [
-        ...localEnriched,
-        ...remoteEntries.flatMap((entry) => remoteEnriched.get(entry.envName) ?? [])
-      ]
-
-      // One-time full launch prompt probe for active/recent non-Bot chats (remote sessions keep their env in sid).
       const launchDelegations = new Map<string, ParsedDelegatedLaunchPrompt>()
-      const probeQueue: { sid: string; rawId: string; prompt: string; promptKey: string }[] = []
-      for (const s of initialEnriched) {
+      const probeQueue: { sid: string; prompt: string; promptKey: string }[] = []
+      for (const s of localEnriched) {
         const sid = s.id
         if (s.kind !== 'chat' || s.botName || s.promptMailType || s.isDispatchedWorkerPrompt || s.isSupervisedWorker) {
           continue
@@ -1859,11 +2129,9 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
         const isActiveOrRecent =
           s.rawState === 'working' || (s.updatedAt > 0 && nowMs - s.updatedAt <= LAUNCH_PROBE_RECENT_WINDOW_MS)
         if (isActiveOrRecent && probeQueue.length < MAX_LAUNCH_PROBES_PER_POLL) {
-          const { rawId } = parseScopedSessionId(s.id)
-          probeQueue.push({ sid, rawId, prompt, promptKey })
+          probeQueue.push({ sid, prompt, promptKey })
         }
       }
-
       if (probeQueue.length > 0) {
         const probed = await Promise.all(
           probeQueue.map(async (item) => ({
@@ -1878,60 +2146,30 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
           if (res.outcome.parsed) launchDelegations.set(res.sid, res.outcome.parsed)
         }
       }
+      const localFinal = launchDelegations.size > 0
+        ? enrichOne(undefined, localSessions, localMeta, nowMs, launchDelegations)
+        : localEnriched
+      const localTitled = await attachBotChatTitles(
+        undefined,
+        localFinal,
+        localMeta,
+        localBotList,
+        [...sessionCache.localBotChatTitles.keys()],
+        sessionCache.localBotChatTitles,
+        sessionCache.localBotTitleRefreshAt
+      )
+      if (localTitled.refreshed) sessionCache.localBotTitleRefreshAt = nowMs
+      sessionCache.local = localTitled.sessions.map((s) => ({ ...s, ownership: 'local' as const }))
+      sessionCache.fetchedAt = nowMs
 
-      let enrichedResult: LiveSession[] = initialEnriched
-      if (launchDelegations.size > 0) {
-        // Re-enrich only environments that actually detected a launch delegation.
-        const localLaunch = new Map<string, ParsedDelegatedLaunchPrompt>()
-        const remoteLaunchByEnv = new Map<string, Map<string, ParsedDelegatedLaunchPrompt>>()
-        for (const [sid, parsed] of launchDelegations.entries()) {
-          const { environment } = parseScopedSessionId(sid)
-          if (!environment) {
-            localLaunch.set(bareSessionId(sid), parsed)
-          } else {
-            const envMap = remoteLaunchByEnv.get(environment) ?? new Map<string, ParsedDelegatedLaunchPrompt>()
-            envMap.set(bareSessionId(sid), parsed)
-            remoteLaunchByEnv.set(environment, envMap)
-          }
-        }
-        const result: LiveSession[] = []
-        if (localLaunch.size > 0) {
-          result.push(...enrichOne(undefined, localSessions, localMeta, nowMs, localLaunch))
-        } else {
-          result.push(...localEnriched)
-        }
-        for (const entry of remoteEntries) {
-          const envLaunch = remoteLaunchByEnv.get(entry.envName)
-          if (!envLaunch || envLaunch.size === 0) {
-            result.push(...(remoteEnriched.get(entry.envName) ?? []))
-          } else {
-            result.push(...enrichOne(entry.envName, entry.sessions, entry.meta, nowMs, envLaunch))
-          }
-        }
-        enrichedResult = result
-      }
-
-      // Resolve real bot chat titles for local and remote bot sessions (one cached `bot chats --all` per bot).
-      const activeRemoteEnvNames = remoteEntries.map((entry) => entry.envName)
-      const remoteMetaByEnv = new Map(remoteEntries.map((entry) => [entry.envName, entry.meta]))
-      const withTitles = await Promise.all([
-        attachBotChatTitles(
-          undefined,
-          enrichedResult.filter((s) => !s.host),
-          localMeta,
-          localBotList
-        ),
-        ...activeRemoteEnvNames.map((envName) => {
-          const meta = remoteMetaByEnv.get(envName) ?? { worktrees: [], inboxMessages: [], workers: [], runs: [] }
-          return attachBotChatTitles(
-            envName,
-            enrichedResult.filter((s) => s.host === envName),
-            meta,
-            remoteEntries.find((entry) => entry.envName === envName)?.botList ?? localBotList
-          )
+      // Kick off remote polling in the background; this poll returns local + last cached remote sessions
+      // immediately so offline/paired hosts never block local refreshes or actions.
+      void refreshRemoteHosts(false)
+        .then((res) => {
+          if (res.changed) options?.onRemoteUpdated?.()
         })
-      ])
-      return withTitles.flat()
+        .catch(() => undefined)
+      return [...sessionCache.local, ...cachedRemoteSessions()]
     },
 
     async focusBotChat(
@@ -1984,7 +2222,7 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
         const botBudget = Math.min(2500, deadline.remaining())
         const botPromise: Promise<{ ok: boolean; focused?: boolean; error?: string } | null> =
           session.botName && botBudget > 300
-            ? this.focusBotChat(session.botName, session.id, env, { timeoutMs: botBudget }).then((res) => {
+            ? adapter.focusBotChat(session.botName, session.id, env, { timeoutMs: botBudget }).then((res) => {
                 remoteChatOpened = res.ok
                 if (res.ok && res.focused !== false) {
                   return res
@@ -2138,7 +2376,7 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
       }
 
       if (session.botName) {
-        const res = await this.focusBotChat(session.botName, session.id, undefined, {
+        const res = await adapter.focusBotChat(session.botName, session.id, undefined, {
           timeoutMs: Math.min(4000, deadline.remaining())
         })
         if (res.ok && res.focused !== false) return { ok: true }
@@ -2242,4 +2480,5 @@ export function createOrcaCliAdapter(options?: OrcaCliAdapterOptions): OrcaCliAd
       return { ok: true, text: '暂未读到助手正文回复。' }
     }
   }
+  return adapter
 }
