@@ -25,8 +25,16 @@ export interface SendReplyResult {
   uncertain?: boolean
 }
 
+export interface ListSessionsOptions {
+  includeBotDelegatedDeliverables?: boolean
+}
+
 export interface OrcaCliAdapter {
-  listSessions(pendingQuickReplyOpIds?: ReadonlyMap<string, string>, tracked?: ReadonlySet<string>): Promise<LiveSession[]>
+  listSessions(
+    pendingQuickReplyOpIds?: ReadonlyMap<string, string>,
+    tracked?: ReadonlySet<string>,
+    options?: ListSessionsOptions
+  ): Promise<LiveSession[]>
   focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
   focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }>
   focusNativeChatTab(
@@ -252,8 +260,33 @@ type RawPsAgent = {
 type RawPsWorktree = {
   repo?: string | null
   bot?: string | null
+  botHome?: boolean | null
+  workspaceKind?: string
   displayName?: string | null
   agents?: RawPsAgent[]
+}
+
+// `bot` also names the manager of ordinary projects. Only the home workspace
+// contains bot chats. Older hosts used the dedicated Bots group without a flag.
+function botHomeSessions(sessions: readonly LiveSession[], worktrees: readonly RawPsWorktree[]): Map<string, string> {
+  const byId = new Map<string, RawPsWorktree>()
+  const byPane = new Map<string, RawPsWorktree>()
+  for (const w of worktrees) {
+    for (const a of w.agents ?? []) {
+      if (a.orcaSessionId) byId.set(bareSessionId(a.orcaSessionId), w)
+      if (a.paneKey) byPane.set(a.paneKey, w)
+    }
+  }
+  const homes = new Map<string, string>()
+  for (const s of sessions) {
+    const id = bareSessionId(s.id)
+    const w = byPane.get(s.paneKey) ?? byId.get(id)
+    const isHome = w?.botHome ?? (w?.workspaceKind !== 'git' && (w?.repo ?? s.repo) === 'Bots')
+    if (!isHome) continue
+    const name = w?.bot?.trim() || w?.displayName?.trim() || s.workspace.trim()
+    if (name) homes.set(id, name)
+  }
+  return homes
 }
 
 export type RawInboxMessage = {
@@ -318,7 +351,7 @@ export interface ParsedDelegatedLaunchPrompt {
  * Parses Orca's native inter-agent mail delivery envelope in `worktree ps` prompt text, e.g.:
  * - `──── From: ORCA_SESSION_ID:5A3B... (orca_session_id:5a3b...) (status) ──── ...`
  * - `──── From: STRUCTWORKER_DE85... (structworker_de85...) (worker_done) ──── ...`
- * - `──── From: RUN:RUN_B2F79DB7D5D4 (run:run_b2f79db7d5d4) (status) ──── ...`
+ * - `──── From: RUN:RUN_000000000001 (run:run_000000000001) (status) ──── ...`
  */
 export function parseInterAgentPrompt(prompt: string): ParsedInterAgentPrompt | null {
   const text = (prompt || '').trimStart()
@@ -717,8 +750,10 @@ export function applyWorktreeHierarchy(
   workers: readonly RawWorkerRow[] = [],
   runs: readonly RawRunRow[] = [],
   launchDelegationsBySessionId: ReadonlyMap<string, ParsedDelegatedLaunchPrompt> = new Map(),
-  bindings?: ProjectBindings
+  bindings?: ProjectBindings,
+  options?: ListSessionsOptions
 ): LiveSession[] {
+  const includeDelegated = Boolean(options?.includeBotDelegatedDeliverables)
   const facts = dispatchFacts(bindings)
   // Mail sent by a worker can carry the worker's dispatch ID on its coordinator's turn.
   // Remove that flag only when the dispatch row proves both ends of this callback.
@@ -730,27 +765,20 @@ export function applyWorktreeHierarchy(
     return { ...session, turnHasDispatchId: false }
   })
   const isLead = (s: LiveSession) => {
+    if (!includeDelegated) return false
     const sid = bareSessionId(s.id)
     const active = facts.active.get(sid)
     return Boolean(s.isTopLevelItemLead || facts.leads.get(sid)?.some(l => !active || active.id === l.dispatch.id))
   }
   const psByPane = new Map<string, RawPsAgent>()
   const psBySessionId = new Map<string, RawPsAgent>()
-  const botByPane = new Map<string, string>()
-  const botBySessionId = new Map<string, string>()
+  const resolvedBotById = botHomeSessions(sessions, worktrees)
 
   for (const w of worktrees) {
-    const worktreeBot = (w.bot || '').trim() || (w.repo === 'Bots' ? (w.displayName || '').trim() : '')
     for (const a of w.agents ?? []) {
-      if (a.paneKey) {
-        psByPane.set(a.paneKey, a)
-        if (worktreeBot) botByPane.set(a.paneKey, worktreeBot)
-      }
+      if (a.paneKey) psByPane.set(a.paneKey, a)
       const aid = bareSessionId(a.orcaSessionId)
-      if (aid) {
-        psBySessionId.set(aid, a)
-        if (worktreeBot) botBySessionId.set(aid, worktreeBot)
-      }
+      if (aid) psBySessionId.set(aid, a)
     }
   }
 
@@ -758,23 +786,18 @@ export function applyWorktreeHierarchy(
   const sessionById = new Map<string, LiveSession>()
   const sessionByPane = new Map<string, LiveSession>()
   const sessionsByBotName = new Map<string, LiveSession[]>()
-  const resolvedBotById = new Map<string, string>()
 
   for (const s of sessions) {
     const sid = bareSessionId(s.id)
     const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
     const paneKey = s.paneKey || ps?.paneKey || ''
-    const botName =
-      (paneKey ? botByPane.get(paneKey) : undefined) ??
-      botBySessionId.get(sid) ??
-      (s.repo === 'Bots' ? s.workspace : undefined)
+    const botName = resolvedBotById.get(sid)
     if (paneKey) {
       livePaneKeys.add(paneKey)
       sessionByPane.set(paneKey, s)
     }
     sessionById.set(sid, s)
     if (botName) {
-      resolvedBotById.set(sid, botName)
       const key = botName.toLowerCase()
       const list = sessionsByBotName.get(key) ?? []
       list.push(s)
@@ -1639,13 +1662,25 @@ export function applyWorktreeHierarchy(
     const outReplyToIsBot = outReply ? resolvedBotById.has(bareSessionId(outReply.to.id)) : false
     const workerPreamble = prompt ? isOrcaWorkerPreamble(prompt) : false
 
+    const {
+      completedDeliverables: _dropDeliv,
+      openHandoffRevisions: _dropOpenRev,
+      supersededDispatchKeys: _dropSupDisp,
+      supersededHandoffs: _dropSupHandoffs,
+      foldedHandoffs: _dropFolded,
+      activeFollowUp: _dropFollowUp,
+      isTopLevelItemLead: _dropLead,
+      ...baseSession
+    } = s
+    const base = includeDelegated ? s : baseSession
+
     return {
-      ...s,
+      ...base,
       paneKey,
       rawState: effectiveState(s),
       ...(directParent && directParent !== s ? { directParentId: directParent.id } : {}),
-      ...(replaced?.size ? { supersededDispatchKeys: [...replaced] } : {}),
-      ...(activeDispatch && facts.continuing.has(activeDispatch.id) ? { activeFollowUp: true } : {}),
+      ...(includeDelegated && replaced?.size ? { supersededDispatchKeys: [...replaced] } : {}),
+      ...(includeDelegated && activeDispatch && facts.continuing.has(activeDispatch.id) ? { activeFollowUp: true } : {}),
       lastAssistantMessage: s.lastAssistantMessage ||
         (s.rawState === 'done' && ps?.state === 'done' && s.updatedAt > 0 && ps.updatedAt === s.updatedAt
           ? (ps.lastAssistantMessage || '').trim() : ''),
@@ -1672,11 +1707,13 @@ export function applyWorktreeHierarchy(
       ...(outReply ? { lastOutgoingAgentReplyAt: outReply.ts, lastOutgoingAgentReplyToIsBot: outReplyToIsBot } : {}),
       ...(inDeleg ? { lastIncomingDelegationAt: inDeleg.ts } : {}),
       ...(delegatedReviewerName ? { delegatedReviewerName } : {}),
-      ...(isLead(s) ? { isTopLevelItemLead: true, isWorkspaceCoordinator: true,
+      ...(includeDelegated && isLead(s) ? { isTopLevelItemLead: true, isWorkspaceCoordinator: true,
         isSupervisedWorker: false, hasLiveParent: false } : {})
     }
   })
-  return attachCompletedDeliverables(enriched, inboxMessages, runIds, nowMs, facts, bindings)
+  return includeDelegated
+    ? attachCompletedDeliverables(enriched, inboxMessages, runIds, nowMs, facts, bindings)
+    : enriched
 }
 
 const LAUNCH_PROBE_RECENT_WINDOW_MS = 15 * 60 * 1000
@@ -1794,7 +1831,11 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
   }
 
   return {
-    async listSessions(pendingQuickReplyOpIds?: ReadonlyMap<string, string>, tracked?: ReadonlySet<string>): Promise<LiveSession[]> {
+    async listSessions(
+      pendingQuickReplyOpIds?: ReadonlyMap<string, string>,
+      tracked?: ReadonlySet<string>,
+      options?: ListSessionsOptions
+    ): Promise<LiveSession[]> {
       const [listRes, psRes, inboxResInitial, workersRes, runsRes] = await Promise.all([
         runOrcaJson(['agent', 'list', '--json']),
         runOrcaJson(['worktree', 'ps', '--limit', '200', '--json']),
@@ -1868,14 +1909,12 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         : lastValidRuns
 
       // Pass 1: enrich with worktree/inbox/worker/run hierarchy (gives `prompt`, `botName`, `promptMailFromKnownSubordinate`).
+      const includeDelegated = Boolean(options?.includeBotDelegatedDeliverables)
+      const hierarchyOpts: ListSessionsOptions = { includeBotDelegatedDeliverables: includeDelegated }
       const nowMs = Date.now()
-      const sessionByPane = new Map(sessions.filter(s => s.paneKey).map(s => [s.paneKey, s.id]))
-      const botIds = worktrees.filter(w => w.bot || w.repo === 'Bots')
-        .flatMap(w => (w.agents ?? []).map(a => bareSessionId(a.orcaSessionId || sessionByPane.get(a.paneKey ?? ''))))
-      const bindings = await readBindings([...liveIds], [...new Set([...botIds,
-        ...sessions.filter(s => s.repo === 'Bots').map(s => bareSessionId(s.id))])])
+      const bindings = await readBindings([...liveIds], [...botHomeSessions(sessions, worktrees).keys()])
       bindings.tracked = tracked
-      const initialEnriched = applyWorktreeHierarchy(sessions, worktrees, inboxMessages, nowMs, workers, [...runs, ...bindings.runs])
+      const initialEnriched = applyWorktreeHierarchy(sessions, worktrees, inboxMessages, nowMs, workers, [...runs, ...bindings.runs], new Map(), undefined, hierarchyOpts)
       const launchDelegations = new Map<string, ParsedDelegatedLaunchPrompt>()
       const probeQueue: { sid: string; sessionId: string; prompt: string; promptKey: string }[] = []
 
@@ -1936,7 +1975,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
           ...(o.turnHasDispatchId ? { turnHasDispatchId: true, turnDispatchId: o.turnDispatchId } : {})
         }
       })
-      return applyWorktreeHierarchy(baseWithLedger, worktrees, inboxMessages, nowMs, workers, runs, launchDelegations, bindings)
+      return applyWorktreeHierarchy(baseWithLedger, worktrees, inboxMessages, nowMs, workers, runs, launchDelegations, bindings, hierarchyOpts)
     },
 
     async focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }> {

@@ -72,7 +72,7 @@ export interface LiveSession {
   turnSenderRelation?: string
   /** True when the current effective turn carries a structured orchestration `dispatchId` in the local ledger. */
   turnHasDispatchId?: boolean
-  /** Bot name when this session belongs to an Orca Bot (from worktree ps `bot` / `repo === 'Bots'`). */
+  /** Bot home chats only. A managing bot on an ordinary project does not qualify. */
   botName?: string
   /** Activity/tab title reported by Orca worktree ps (may differ from conversationName on Bot home chats). */
   activityTitle?: string

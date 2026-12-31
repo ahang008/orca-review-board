@@ -27,8 +27,8 @@ const bindings = (dispatches: DispatchContext[]): ProjectBindings => ({
 const poll = (dispatches: DispatchContext[], patch: Partial<LiveSession> = {}, others: LiveSession[] = []) =>
   applyWorktreeHierarchy([session(2, { turnHasDispatchId: true, turnDispatchId: dispatches.at(-1)?.id,
     turnSenderRelation: 'coordinator', turnSenderSessionId: id(1), ...patch }), ...others],
-    [], [], 7000, [], [], new Map(), bindings(dispatches))
-const opts = { now: 7000, seedExistingDoneOnFirstRun: false }
+    [], [], 7000, [], [], new Map(), bindings(dispatches), { includeBotDelegatedDeliverables: true })
+const opts = { now: 7000, seedExistingDoneOnFirstRun: false, includeBotDelegatedDeliverables: true }
 const first = poll([root])
 const initial = reconcileSessions(emptyStore(), first, { ...opts, now: 2200 }).store
 const version = buildCards(initial, first, []).cards[0].reviewVersion!
@@ -197,7 +197,7 @@ test('verified internal handoff revision suspends only the matching version unti
     }
     return applyWorktreeHierarchy([bot, lead, session(3, {
       rawState: n === 3 ? 'working' : 'done', turnHasDispatchId: true, turnSenderSessionId: lead.id
-    })], [], [], opts.now, [], [], new Map(), b)
+    })], [], [], opts.now, [], [], new Map(), b, { includeBotDelegatedDeliverables: true })
   }
   const prev = reconcileSessions(emptyStore(), step(2), opts).store
   assert.equal(prev.records[lead.id].pendingDeliverables?.length, 1)
@@ -247,7 +247,7 @@ function revisions(now: number, omit: string[] = [], secondRevision = false) {
     triggers: [20000, 16500, 5000].filter(t => t <= now).map(at =>
       ({ id: bot.id, at, human: 0, callback: 1, triggerFromSessionId: lead.id }))
   }
-  return applyWorktreeHierarchy([bot, lead], [], [], now, [], [], new Map(), b)[1]
+  return applyWorktreeHierarchy([bot, lead], [], [], now, [], [], new Map(), b, { includeBotDelegatedDeliverables: true })[1]
 }
 
 test('another item in the same conversation cannot close a revision while waiting for its return', () => {

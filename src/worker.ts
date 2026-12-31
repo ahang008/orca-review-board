@@ -32,6 +32,7 @@ const DEBOUNCE_MS = 400
 
 let injectedAdapter: OrcaCliAdapter | null = null
 let activeStop: (() => Promise<void>) | null = null
+let activeStopPromise: Promise<void> | null = null
 
 /** Test/check hook: inject a mock Orca CLI adapter so tests and `plugin check` never spawn real CLI processes. */
 export function __setCliAdapterForTests(adapter: OrcaCliAdapter | null): void {
@@ -40,7 +41,7 @@ export function __setCliAdapterForTests(adapter: OrcaCliAdapter | null): void {
 
 export default function activate(orca: OrcaWorkerApi): void {
   // Defensive cleanup in case Orca re-activates without calling deactivate().
-  const priorStop = activeStop ? activeStop() : null
+  const priorStop = activeStop ? activeStop() : activeStopPromise
   activeStop = null
 
   let disposed = false
@@ -63,6 +64,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let focusedWorkspace: string | null = null
   let lastError: string | null = null
   let refreshedAt = 0
+  let lastIncludeDelegated: boolean | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let unverifiedRetryTimer: ReturnType<typeof setTimeout> | null = null
   let lastUnverifiedKey = ''
@@ -109,7 +111,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     return run
   }
 
-  async function readSettings(): Promise<BoardSettingsView & { seedExistingDoneOnFirstRun: boolean }> {
+  async function readSettings(): Promise<
+    BoardSettingsView & { seedExistingDoneOnFirstRun: boolean; includeBotDelegatedDeliverables: boolean }
+  > {
     try {
       const all = await orca.settings.get()
       const scope: WorkspaceScopeSetting = all.workspaceScope === 'focused' ? 'focused' : 'all'
@@ -119,6 +123,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         showLastReply: all.showLastReply !== false,
         notifyOnReviewReady: all.notifyOnReviewReady === true,
         seedExistingDoneOnFirstRun: all.seedExistingDoneOnFirstRun !== false,
+        includeBotDelegatedDeliverables: all.includeBotDelegatedDeliverables === true,
         hiddenWorkspaces: parseHiddenWorkspaces(all.hiddenWorkspaces)
       }
     } catch {
@@ -128,6 +133,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         showLastReply: true,
         notifyOnReviewReady: false,
         seedExistingDoneOnFirstRun: true,
+        includeBotDelegatedDeliverables: false,
         hiddenWorkspaces: []
       }
     }
@@ -260,7 +266,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         for (const key of Object.keys(record.approvedDeliverables ?? {})) tracked.add(key)
         for (const key of Object.keys(record.viewedDeliverables ?? {})) tracked.add(key)
       }
-      sessions = await cli.listSessions(pendingOpIds, tracked)
+      sessions = await cli.listSessions(pendingOpIds, tracked, {
+        includeBotDelegatedDeliverables: fullSettings.includeBotDelegatedDeliverables
+      })
     } catch (err) {
       if (disposed) return disposedSnapshot()
       lastError = err instanceof Error ? err.message : '读取 Orca 会话列表失败'
@@ -278,7 +286,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const now = Date.now()
     const { store: nextStore, newlyInReview } = reconcileSessions(prevStore, sessions, {
       now,
-      seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun
+      seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun,
+      includeBotDelegatedDeliverables: fullSettings.includeBotDelegatedDeliverables
     })
     if (disposed) return disposedSnapshot()
     // Publish the new session list and timestamp only after its review decisions are durable.
@@ -292,6 +301,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     pendingQuickReplies.clear()
     liveSessions = sessions
     refreshedAt = now
+    lastIncludeDelegated = fullSettings.includeBotDelegatedDeliverables
     lastError = null
 
     const unverifiedChats = sessions.filter(
@@ -703,6 +713,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (disposed) return
     void serial(async () => {
       if (disposed) return
+      const fullSettings = await readSettings()
+      if (disposed) return
+      if (lastIncludeDelegated !== null && fullSettings.includeBotDelegatedDeliverables !== lastIncludeDelegated) {
+        await refreshInternal(true)
+        return
+      }
       const store = await loadStore()
       if (disposed) return
       await publish(store)
@@ -728,6 +744,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       subWs.dispose()
       subSettings.dispose()
       stopPromise = (async () => {
+        if (priorStop) {
+          await priorStop.catch(() => undefined)
+        }
         while (inFlightWrites.size > 0) {
           await Promise.all([...inFlightWrites])
         }
@@ -738,7 +757,15 @@ export default function activate(orca: OrcaWorkerApi): void {
 }
 
 export function deactivate(): Promise<void> {
-  const stop = activeStop
-  activeStop = null
-  return stop ? stop() : Promise.resolve()
+  if (activeStop) {
+    const stop = activeStop
+    activeStop = null
+    const p = stop()
+    activeStopPromise = p
+    void p.finally(() => {
+      if (activeStopPromise === p) activeStopPromise = null
+    })
+    return p
+  }
+  return activeStopPromise ?? Promise.resolve()
 }

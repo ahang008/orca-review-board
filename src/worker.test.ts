@@ -1,6 +1,6 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { BoardSnapshot, LiveSession } from './protocol'
-import type { FocusNativeChatOptions, OrcaCliAdapter } from './orcaCli'
+import { applyWorktreeHierarchy, type FocusNativeChatOptions, type OrcaCliAdapter } from './orcaCli'
 import { createReviewStore } from './reviewStore'
 import * as workerModule from './worker'
 
@@ -488,7 +488,7 @@ test('oversized UTF-8 board posts use a small notification and preserve every ca
 })
 
 const projectId = (n: number) => '11111111-1111-4111-8111-00000000000' + n
-function projectFixture() {
+function projectFixture(extraSettings: Record<string, unknown> = {}) {
   const list: LiveSession[] = [
     { ...testSession('founder'), rawState: 'done', botName: 'coordinator-bot', lastAssistantMessage: '汇总' },
     ...[1, 2, 3, 4].map((n): LiveSession => ({
@@ -504,7 +504,7 @@ function projectFixture() {
   }))
   const context = { workspaceId: '', displayName: '同名工作区', branch: '', terminals: [] }
   const host = mockHost({
-    settings: { seedExistingDoneOnFirstRun: false },
+    settings: { seedExistingDoneOnFirstRun: false, ...extraSettings },
     results: {
       'workspace.list': { workspaces, truncated: false },
       'workspace.readContext': () => ({ ...context }),
@@ -518,6 +518,54 @@ function projectFixture() {
   workerModule.__setCliAdapterForTests(cli)
   return { sessions, cli, host, workspaces }
 }
+
+test('card.open distinguishes a managed project delivery from its Bot home chat', async () => {
+  const { host, cli, sessions } = projectFixture({ includeBotDelegatedDeliverables: true })
+  const project = projectId(1), home = projectId(2), bot = '示例助手'
+  const now = Date.now()
+  sessions.list = applyWorktreeHierarchy([
+    { ...sessions.list[1], paneKey: 'pp', updatedAt: now },
+    { ...testSession(home), worktreeId: 'home', workspace: bot, paneKey: 'ph',
+      title: '日常统筹', rawState: 'done', lastAssistantMessage: '助手汇总', updatedAt: now }
+  ], [
+    { repo: '商单', bot, workspaceKind: 'git', agents: [{ orcaSessionId: project, paneKey: 'pp' }] },
+    { repo: 'Bots', bot, botHome: true, agents: [{ orcaSessionId: home, paneKey: 'ph' }] }
+  ], [], now, [], [], new Map(), {
+    runs: [], drivers: [{ id: home, at: now - 3000, human: 1 }],
+    messages: [
+      { id: 'msg_a1', type: 'handoff', from_handle: home, to_handle: project, subject: '示例任务', created_at: now - 2000 },
+      { id: 'msg_a2', type: 'status', from_handle: project, to_handle: home, reply_to: 'msg_a1', body: '交付完成', created_at: now - 1000 }
+    ]
+  }, { includeBotDelegatedDeliverables: true })
+  assert.equal(sessions.list[0].completedDeliverables?.[0].fromBotSessionId, home)
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    const first = await worker.request('board.get', { refresh: true })
+    assert.equal(first.counts.review, 2)
+    const open = (id: string) => worker.request('card.open', { id, reviewVersion: first.cards.find(c => c.id === id)!.reviewVersion })
+    host.respond('workspace.readContext', { workspaceId: 'folder:project-4', displayName: '同名工作区', branch: '', terminals: [] })
+    assert.equal((await open(project)).ok, false)
+    assert.deepEqual(cli.focusedTabs, [])
+    assert.deepEqual(cli.focusedBots, [])
+    assert.ok((await worker.request('board.get', {})).cards.every(c => !c.viewed))
+
+    host.respond('workspace.readContext', { workspaceId: 'folder:project-1', displayName: '同名工作区', branch: '', terminals: [] })
+    const opened = await open(project)
+    assert.equal(opened.ok, true)
+    assert.deepEqual(cli.focusedTabs, ['项目主控1'])
+    assert.deepEqual(cli.focusedBots, [])
+    assert.equal(opened.snapshot?.cards.find(c => c.id === project)?.viewed, true)
+    assert.equal(opened.snapshot?.cards.find(c => c.id === home)?.viewed, false)
+    const direct = await open(home)
+    assert.equal(direct.ok, true)
+    assert.deepEqual(cli.focusedBots, [{ botName: bot, sessionId: home }])
+    assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'folder:project-1' }, { workspaceId: 'folder:project-1' }])
+    assert.equal(direct.snapshot?.counts.review, 2)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
 
 test('delivery: direct folder and Bot opens update only their own cards and keep the founder independent across restart', async () => {
   const { host, cli, sessions, req, delivery } = deliveryFixture()
@@ -648,7 +696,7 @@ test('delivery: delayed focus cannot block completion or re-create a viewed row 
 })
 
 function deliveryFixture() {
-  const fixture = projectFixture()
+  const fixture = projectFixture({ includeBotDelegatedDeliverables: true })
   const { sessions } = fixture
   const now = Date.now() - 5000
   sessions.list[1].completedDeliverables = ['搜索优化', '体验方案', 'ApiX'].map((subject, i) => ({
@@ -1301,5 +1349,242 @@ test('card.detail stops before calling readLatestReply if deactivate runs during
   } finally {
     releaseRead()
     await worker.deactivate()
+  }
+})
+
+test('default settings suppress persisted Bot delegated deliverables and honor live setting toggles', async () => {
+  const botId = projectId(1)
+  const workerId = projectId(2)
+  const humanId = projectId(3)
+  const now = Date.now()
+  const sessions: { list: LiveSession[] } = {
+    list: [
+      { ...testSession(botId), rawState: 'done', botName: '总控助手', title: '总控助手', updatedAt: now - 1000, lastAssistantMessage: '汇总完成' },
+      {
+        ...testSession(workerId), rawState: 'done', title: '内部执行子工', turnReviewOwner: 'agent',
+        updatedAt: now - 2000, lastAssistantMessage: '已回传上级',
+        completedDeliverables: [{
+          deliverableKey: 'item:u301:ctx_301', deliverableVersion: 'ctx_301:1000:msg_301',
+          subject: '内部任务', summary: '子工回报', deliveredAt: now - 2000,
+          fromBotName: '总控助手', fromBotSessionId: botId, sourceKind: 'bot_item_lead', itemNumber: 301
+        }]
+      },
+      { ...testSession(humanId), rawState: 'done', title: '本人直接对话', turnReviewOwner: 'human', updatedAt: now - 3000, lastAssistantMessage: '本人提问回复' }
+    ]
+  }
+  const baseCli = makeMockCli(sessions)
+  const receivedFlags: boolean[] = []
+  workerModule.__setCliAdapterForTests({
+    ...baseCli,
+    async listSessions(opIds, tracked, options) {
+      receivedFlags.push(Boolean(options?.includeBotDelegatedDeliverables))
+      const raw = await baseCli.listSessions(opIds, tracked, options)
+      if (!options?.includeBotDelegatedDeliverables) {
+        return raw.map(({ completedDeliverables: _omit, ...rest }) => rest)
+      }
+      return raw
+    }
+  })
+
+  // Pre-seed a v0.2.0 gzip store with a persisted bot_item_lead card on workerId.
+  const hostSettings: Record<string, unknown> = { seedExistingDoneOnFirstRun: false }
+  let settingsListener: (() => void) | null = null
+  const host = mockHost({ settings: hostSettings })
+  const shared = new Map<string, unknown>()
+  const sharedStorage = {
+    async get(k: string) { return (shared.get(k) ?? null) as never },
+    async set(k: string, v: unknown) { shared.set(k, v) }
+  }
+  await createReviewStore(sharedStorage).saveStore({
+    version: 1, bootstrapped: true, delegationMigrationV3: true,
+    records: {
+      [workerId]: {
+        id: workerId, bucket: 'review', suppressed: false, lastRawState: 'done', lastUpdatedAt: now - 2000,
+        lastReplyHash: 'h', reviewSinceAt: now - 2000, completedAt: null, completedTurnAt: null, completedReplyHash: null,
+        lastSeenAt: now - 1000,
+        pendingDeliverables: sessions.list[1].completedDeliverables,
+        deliveryBase: { bucket: 'done', suppressed: true, reviewSinceAt: null, running: false }
+      }
+    }
+  })
+
+  const worker = await mountWorker({
+    ...workerModule,
+    default(orca) {
+      workerModule.default({
+        ...orca,
+        storage: {
+          ...orca.storage,
+          async get(key) { return sharedStorage.get(key) },
+          async set(key, value) { await sharedStorage.set(key, value) }
+        },
+        settings: {
+          ...orca.settings,
+          async get() { return { ...hostSettings } },
+          onDidChange(listener) {
+            settingsListener = () => listener({} as never)
+            return orca.settings.onDidChange(listener)
+          }
+        }
+      })
+    }
+  }, { host })
+
+  try {
+    // Default (includeBotDelegatedDeliverables unset -> false): leaked bot_item_lead is migrated out!
+    const snap1 = await worker.request('board.get', { refresh: true })
+    assert.deepEqual(receivedFlags, [false])
+    assert.deepEqual(snap1.cards.filter(c => c.bucket === 'review').map(c => c.id).sort(), [botId, humanId].sort())
+    assert.ok(!snap1.cards.some(c => c.id === workerId))
+
+    // Opt-in toggle ON -> refreshes immediately and shows workerId deliverable.
+    hostSettings.includeBotDelegatedDeliverables = true
+    assert.ok(settingsListener)
+    settingsListener()
+    await new Promise(resolve => setTimeout(resolve, 60))
+    const snap2 = await worker.request('board.get', {})
+    assert.equal(receivedFlags.at(-1), true)
+    assert.ok(snap2.cards.some(c => c.id === workerId && c.bucket === 'review'))
+
+    // Toggle back OFF -> cleans workerId back out immediately.
+    hostSettings.includeBotDelegatedDeliverables = false
+    settingsListener()
+    await new Promise(resolve => setTimeout(resolve, 60))
+    const snap3 = await worker.request('board.get', {})
+    assert.equal(receivedFlags.at(-1), false)
+    assert.ok(!snap3.cards.some(c => c.id === workerId))
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('concurrent deactivate calls share the same stopPromise and wait for in-flight writes to settle', async () => {
+  const sessions = { list: [testSession('s-conc')] }
+  workerModule.__setCliAdapterForTests(makeMockCli(sessions))
+  let pauseWrite = true
+  let writePaused!: () => void
+  let releaseWrite!: () => void
+  const paused = new Promise<void>(resolve => { writePaused = resolve })
+  const gate = new Promise<void>(resolve => { releaseWrite = resolve })
+
+  const worker = await mountWorker({
+    ...workerModule,
+    default(orca) {
+      workerModule.default({
+        ...orca,
+        storage: {
+          ...orca.storage,
+          async set(key, value) {
+            if (pauseWrite) {
+              pauseWrite = false
+              writePaused()
+              await gate
+            }
+            return orca.storage.set(key, value)
+          }
+        }
+      })
+    }
+  })
+
+  try {
+    const req = worker.request('board.get', { refresh: true })
+    await paused
+    let firstDone = false
+    let secondDone = false
+    const p1 = workerModule.deactivate().then(() => { firstDone = true })
+    const p2 = workerModule.deactivate().then(() => { secondDone = true })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.equal(firstDone, false, 'first deactivate must await in-flight write')
+    assert.equal(secondDone, false, 'concurrent second deactivate must reuse stopPromise and await in-flight write')
+    releaseWrite()
+    await Promise.all([p1, p2, req])
+    assert.equal(firstDone, true)
+    assert.equal(secondDone, true)
+  } finally {
+    releaseWrite()
+    await worker.deactivate()
+  }
+})
+
+test('rapid consecutive reloads wait for priorStop so instance 1 stale write cannot overwrite instance 3 sign-off', async () => {
+  for (const mode of ['deactivate-then-reload', 'direct-reactivate', 'prior-write-reject'] as const) {
+    const shared = new Map<string, unknown>()
+    const sharedStorage = {
+      async get(key: string) { return (shared.get(key) ?? null) as never },
+      async set(key: string, value: unknown) { shared.set(key, value) }
+    }
+    const baseSession: LiveSession = {
+      ...testSession('s-rapid'), rawState: 'done', title: '待签收任务',
+      lastAssistantMessage: '终稿已备好', updatedAt: 5000
+    }
+    workerModule.__setCliAdapterForTests(makeMockCli({ list: [baseSession] }))
+
+    let pauseWrite = true
+    let writePaused!: () => void
+    let releaseWrite!: () => void
+    const paused = new Promise<void>(resolve => { writePaused = resolve })
+    const gate = new Promise<void>(resolve => { releaseWrite = resolve })
+    const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+
+    const mountWithShared = (interceptFirstWrite: boolean) => mountWorker({
+      ...workerModule,
+      default(orca) {
+        workerModule.default({
+          ...orca,
+          storage: {
+            ...orca.storage,
+            async get(key) { return sharedStorage.get(key) },
+            async set(key, value) {
+              if (interceptFirstWrite && pauseWrite) {
+                pauseWrite = false
+                writePaused()
+                await gate
+                if (mode === 'prior-write-reject') throw new Error('disk io error')
+              }
+              await sharedStorage.set(key, value)
+            }
+          }
+        })
+      }
+    }, { host })
+
+    const w1 = await mountWithShared(true)
+    let w2: Awaited<ReturnType<typeof mountWorker>> | undefined
+    let w3: Awaited<ReturnType<typeof mountWorker>> | undefined
+    try {
+      const req1 = w1.request('board.get', { refresh: true }).catch(() => undefined)
+      await paused
+
+      let stop1: Promise<void> | undefined
+      if (mode !== 'direct-reactivate') {
+        stop1 = w1.deactivate()
+      }
+      w2 = await mountWithShared(false)
+      let stop2Done = false
+      const stop2 = w2.deactivate().then(() => { stop2Done = true })
+      await new Promise(resolve => setTimeout(resolve, 25))
+      assert.equal(stop2Done, false, mode + ': instance 2 deactivate must await priorStop from instance 1')
+
+      releaseWrite()
+      await Promise.all([stop1 ?? Promise.resolve(), stop2, req1])
+      assert.equal(stop2Done, true, mode + ': instance 2 deactivate resolves once instance 1 write settles')
+
+      w3 = await mountWithShared(false)
+      const snap = await w3.request('board.get', { refresh: true })
+      const card = snap.cards.find(c => c.id === 's-rapid')!
+      assert.equal(card.bucket, 'review')
+      const signed = await w3.request('card.complete', { id: 's-rapid', reviewVersion: card.reviewVersion })
+      assert.equal(signed.ok, true)
+      assert.equal(signed.snapshot?.cards.find(c => c.id === 's-rapid')?.bucket, 'done')
+
+      const persisted = await createReviewStore(sharedStorage).loadStore()
+      assert.equal(persisted.records['s-rapid'].bucket, 'done', mode + ': stale write must never clobber instance 3 sign-off')
+    } finally {
+      releaseWrite()
+      await w1.deactivate()
+      await w2?.deactivate()
+      await w3?.deactivate()
+    }
   }
 })

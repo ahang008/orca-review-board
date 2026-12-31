@@ -30,6 +30,8 @@ export interface StoredSessionRecord {
   pendingDeliverables?: CoordinatorDeliverable[]
   /** The normal conversation state underneath a single card with pending deliverables. */
   deliveryBase?: { bucket: ReviewBucket; suppressed?: boolean; reviewSinceAt: number | null; running: boolean }
+  /** Persists across unverified polls after retiring a delivery overlay so an unconfirmed briefing/human reply is never dropped as a stale >10m first-seen chat. */
+  migratedFromDeliveryOverlay?: boolean
   /** Survives clearing the parent reply baseline on done -> working -> review. */
   projectCutoffAt?: number
   id: string
@@ -250,6 +252,8 @@ function hasNewerReply(
 export interface ReconcileOptions {
   now: number
   seedExistingDoneOnFirstRun: boolean
+  /** When false (default), Bot-delegated deliverables (`bot_item_lead` / `bot_handoff`) stay with the issuing Bot. */
+  includeBotDelegatedDeliverables?: boolean
 }
 
 export interface ReconcileResult {
@@ -264,6 +268,7 @@ const COMPACT_OPTIONAL_KEYS: readonly (keyof StoredSessionRecord)[] = [
   'approvedDeliverables',
   'pendingDeliverables',
   'deliveryBase',
+  'migratedFromDeliveryOverlay',
   'projectCutoffAt',
   'lastDirectHumanInputAt',
   'suppressed',
@@ -1111,18 +1116,22 @@ function reconcileConversations(
         old.completedAt !== null || old.completedReplyHash !== null || old.completedDeliveryId != null
       const isStaleFirstSeen =
         !hadCompletedHumanBaseline &&
+        !old.migratedFromDeliveryOverlay &&
         options.seedExistingDoneOnFirstRun &&
         s.updatedAt > 0 &&
         options.now - s.updatedAt > STALE_DISCOVERY_MS
       const hasNewHumanReply = hadCompletedHumanBaseline
         ? hasNewerReply(s, replyHash, old.completedTurnAt, old.completedReplyHash, promptChanged, old.completedDeliveryId)
-        : s.lastAssistantMessage.trim() !== '' && !(isFirstRun && options.seedExistingDoneOnFirstRun) && !isStaleFirstSeen
+        : s.lastAssistantMessage.trim() !== '' &&
+          !(isFirstRun && options.seedExistingDoneOnFirstRun && !old.migratedFromDeliveryOverlay) &&
+          !isStaleFirstSeen
 
       if (hasNewHumanReply) {
         record = {
           ...old,
           bucket: 'review',
           suppressed: false,
+          migratedFromDeliveryOverlay: false,
           lastRawState: 'done',
           lastUpdatedAt: s.updatedAt,
           lastReplyHash: replyHash,
@@ -1146,6 +1155,7 @@ function reconcileConversations(
           ...old,
           bucket: 'done',
           suppressed: false,
+          migratedFromDeliveryOverlay: false,
           lastRawState: 'done',
           lastUpdatedAt: s.updatedAt,
           lastReplyHash: replyHash,
@@ -1424,11 +1434,23 @@ function reconcileConversations(
   }
 }
 
-function baseConversation(rec: StoredSessionRecord): StoredSessionRecord {
+function baseConversation(rec: StoredSessionRecord, markMigrated = false): StoredSessionRecord {
   const base = rec.deliveryBase
-  if (!base) return rec
+  const migratedFlag = markMigrated || Boolean(rec.migratedFromDeliveryOverlay)
+  if (!base) {
+    if (!rec.pendingDeliverables?.length) return rec
+    const hasOwnReview = Boolean(rec.reviewOrigin || rec.preservedReview || rec.manualReopenAt)
+    return compactStoredRecord({
+      ...rec,
+      ...(hasOwnReview ? {} : { bucket: 'done' as const, suppressed: true, reviewSinceAt: null }),
+      ...(migratedFlag ? { migratedFromDeliveryOverlay: true } : {}),
+      pendingDeliverables: undefined
+    })
+  }
   return compactStoredRecord({ ...rec, bucket: base.bucket, suppressed: base.suppressed,
-    reviewSinceAt: base.reviewSinceAt, deliveryBase: undefined, pendingDeliverables: undefined })
+    reviewSinceAt: base.reviewSinceAt,
+    ...(migratedFlag ? { migratedFromDeliveryOverlay: true } : {}),
+    deliveryBase: undefined, pendingDeliverables: undefined })
 }
 
 function showDeliveries(rec: StoredSessionRecord, pending: CoordinatorDeliverable[], running: boolean) {
@@ -1652,21 +1674,48 @@ export function reconcileSessions(
   prevInput: PersistedReviewStore, sessions: readonly LiveSession[], options: ReconcileOptions
 ): ReconcileResult {
   const prev = normalizeStore(prevInput)
+  const includeDelegated = Boolean(options.includeBotDelegatedDeliverables)
   const records = { ...prev.records }
   const followups = new Map<string, number>()
   const conversations = sessions.map(s => {
     const old = prev.records[s.id]
     const at = Math.max(old?.lastDirectHumanInputAt ?? 0, verifiedDirectHumanAt(s))
     followups.set(s.id, at)
-    const briefing = s.turnReviewOwner === 'top_level_briefing' &&
+    const briefing = includeDelegated && s.turnReviewOwner === 'top_level_briefing' &&
       (old?.pendingDeliverables?.length || s.completedDeliverables?.length)
-    if (old) records[s.id] = discardSupersededReview(baseConversation(briefing ? removeCurrentBriefing(old, s) : old), at)
-    return briefing ? { ...s, turnReviewOwner: 'agent' as const } : s
+    const markMigrated = !includeDelegated && Boolean(old?.pendingDeliverables?.length)
+    if (old) records[s.id] = discardSupersededReview(baseConversation(briefing ? removeCurrentBriefing(old, s) : old, markMigrated), at)
+    const clean = !includeDelegated && s.isTopLevelItemLead ? { ...s, isTopLevelItemLead: false } : s
+    return briefing ? { ...clean, turnReviewOwner: 'agent' as const } : clean
   })
   const result = reconcileConversations({ ...prev, records }, conversations, options)
   const alerts = new Map(result.newlyInReview.map(s => [s.id, s]))
   for (const s of sessions) {
     const old = prev.records[s.id]
+    const humanFollowupAt = followups.get(s.id)!
+    let rec = result.store.records[s.id]
+    if (!includeDelegated) {
+      const hadPending = Boolean(old?.pendingDeliverables?.length)
+      const keepMigratedFlag = Boolean(rec.suppressed && s.turnReviewOwner === 'unverified' && (hadPending || old?.migratedFromDeliveryOverlay))
+      const clearStaleView = hadPending && (
+        rec.bucket !== 'review' ||
+        Boolean(rec.suppressed) ||
+        Boolean(rec.viewedVersion && rec.viewedVersion !== reviewContent(s, { ...rec, pendingDeliverables: undefined }).reviewVersion)
+      )
+      result.store.records[s.id] = compactStoredRecord({
+        ...rec,
+        ...(humanFollowupAt ? { lastDirectHumanInputAt: humanFollowupAt } : {}),
+        ...(old?.approvedDeliverables ? { approvedDeliverables: old.approvedDeliverables } : {}),
+        ...(old?.viewedDeliverables ? { viewedDeliverables: old.viewedDeliverables } : {}),
+        ...(old?.retiredDispatchKeys?.length ? { retiredDispatchKeys: old.retiredDispatchKeys } : {}),
+        ...(old?.retiredHandoffs?.length ? { retiredHandoffs: old.retiredHandoffs } : {}),
+        migratedFromDeliveryOverlay: keepMigratedFlag,
+        pendingDeliverables: undefined,
+        deliveryBase: undefined,
+        ...(clearStaleView ? { viewedVersion: null, viewedAt: null } : {})
+      })
+      continue
+    }
     const followUp = hasActiveFollowUp(s, old)
     const running = s.rawState === 'working' || (s.activeChildCount ?? 0) > 0 || followUp
     const replaced = new Set([...(old?.retiredDispatchKeys ?? []), ...(s.supersededDispatchKeys ?? [])])
@@ -1674,8 +1723,6 @@ export function reconcileSessions(
       .map(entry => [JSON.stringify([entry.key, entry.version]), entry]))
     const superseded = (d: CoordinatorDeliverable) => replaced.has(d.deliverableKey) ||
       revised.has(JSON.stringify([d.deliverableKey, d.deliverableVersion]))
-    const humanFollowupAt = followups.get(s.id)!
-    let rec = result.store.records[s.id]
     if (humanFollowupAt) rec.lastDirectHumanInputAt = humanFollowupAt
     if (replaced.size) rec.retiredDispatchKeys = [...replaced]
     if (revised.size) rec.retiredHandoffs = [...revised.values()]
@@ -1859,6 +1906,7 @@ export function markCardDone(
     viewedAt: undefined,
     pendingDeliverables: undefined,
     deliveryBase: undefined,
+    migratedFromDeliveryOverlay: false,
     bucket: concurrent ? 'working' : 'done',
     suppressed: false,
     lastRawState: session.rawState,
@@ -1907,6 +1955,7 @@ export function reopenCardToReview(
   const existing = prev.records[session.id]
   const nextRecord: StoredSessionRecord = {
     id: session.id,
+    migratedFromDeliveryOverlay: false,
     bucket: 'review',
     suppressed: false,
     lastRawState: session.rawState,
@@ -1969,6 +2018,7 @@ export function markCardWorking(
     viewedAt: null,
     pendingDeliverables: undefined,
     deliveryBase: undefined,
+    migratedFromDeliveryOverlay: false,
     bucket: 'working',
     suppressed: false,
     lastRawState: 'working',

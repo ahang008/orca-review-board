@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { createReviewStore } from './reviewStore'
 import type { JsonValue } from 'orca/worker'
-import { createProjectBindingReader, createTurnOwnerReader, readSqliteRows, verifiedTurnOwner, type TurnReceipt } from './turnOwner'
+import { createProjectBindingReader, createTurnOwnerReader, readSqliteRows, verifiedTurnOwner, type ProjectBindings, type TurnReceipt } from './turnOwner'
 import { assert, describe, test } from 'orca/testing'
 import type { LiveSession } from './protocol'
 import {
@@ -21,6 +21,7 @@ import {
 import {
   buildCards,
   compactReply,
+  computeReplyVersion,
   computeReviewVersion,
   hashText,
   markCardViewed,
@@ -31,7 +32,8 @@ import {
   markCardWorking,
   parseHiddenWorkspaces,
   reconcileSessions,
-  reopenCardToReview
+  reopenCardToReview,
+  type PersistedReviewStore
 } from './state'
 
 function session(overrides: Partial<LiveSession> = {}): LiveSession {
@@ -340,6 +342,28 @@ describe('review state machine', () => {
       746 sortable 日常统筹主聊天, 主聊天：bot 的主要对话。它的记忆、自动化以及他人的请求都会汇集到这里
     `
     assert.deepEqual(findChatElementInTree(botTabTree, '日常统筹主聊天'), { index: 746, via: 'tab' })
+  })
+
+  test('managed projects retain child links; only verified or legacy Bot homes get bot handles', () => {
+    const list = applyWorktreeHierarchy([
+      session({ id: 'project', paneKey: 'pp', title: '示例助手' }),
+      session({ id: 'child', paneKey: 'pc', rawState: 'working', turnReviewOwner: 'agent' }),
+      session({ id: 'home', paneKey: 'ph', worktreeId: 'home', repo: '' }),
+      session({ id: 'legacy', paneKey: 'pl', worktreeId: 'legacy' }),
+      session({ id: 'other', paneKey: 'po', worktreeId: 'other', repo: 'Bots' }),
+      session({ id: 'fallback', paneKey: 'pf', worktreeId: 'fallback', repo: 'Bots', workspace: '旧版助手二' })
+    ], [
+      { repo: '示例项目', bot: '示例助手', agents: [
+        { orcaSessionId: 'project', paneKey: 'pp' },
+        { orcaSessionId: 'child', paneKey: 'pc', parentPaneKey: 'pp' }
+      ] },
+      { botHome: true, bot: '示例助手', agents: [{ paneKey: 'ph' }] },
+      { repo: 'Bots', displayName: '旧版助手', agents: [{ orcaSessionId: 'legacy' }] },
+      { repo: 'Bots', bot: '示例助手', botHome: false, agents: [{ orcaSessionId: 'other' }] }
+    ])
+    assert.deepEqual(list.map(s => s.botName), [undefined, undefined, '示例助手', '旧版助手', undefined, '旧版助手二'])
+    assert.deepEqual(list[0].activeChildIds, ['child'])
+    assert.equal(list[1].hasLiveParent, true)
   })
 
   test('parseInterAgentPrompt extracts sender session id, bot name, and mail type', () => {
@@ -2808,7 +2832,8 @@ describe('exact session navigation', () => {
 describe('coordinator deliverables', () => {
   const id = (i: number) => '22222222-2222-4222-8222-' + String(i).padStart(12, '0')
   const ref = (i: number) => 'orca_session_id:' + id(i)
-  const opts = { now: 9000, seedExistingDoneOnFirstRun: false }
+  const opts = { now: 9000, seedExistingDoneOnFirstRun: false, includeBotDelegatedDeliverables: true }
+  const delivHierarchy = { includeBotDelegatedDeliverables: true }
   const bot = session({ id: id(1), botName: 'coordinator-bot', title: '总控', repo: 'Bots',
     workspace: 'coordinator-bot', turnReviewOwner: 'human', turnSubmittedAt: 1000 })
   const lead = (i: number, extra: Partial<LiveSession> = {}) => session({
@@ -2897,7 +2922,7 @@ describe('coordinator deliverables', () => {
         lead(6, { rawState: 'working', turnHasDispatchId: true, turnDispatchId: 'ctx_109', turnSenderSessionId: id(2) }),
         lead(7, { turnHasDispatchId: true, turnDispatchId: 'ctx_106' })]
       const sync = async () => applyWorktreeHierarchy(list, [{ agents: [{ orcaSessionId: id(2),
-        children: [{ state: 'working', dispatchId: 'ctx_109' }] }] }], [], opts.now, [], [], new Map(), await reader(list.map(s => s.id)))
+        children: [{ state: 'working', dispatchId: 'ctx_109' }] }] }], [], opts.now, [], [], new Map(), await reader(list.map(s => s.id)), delivHierarchy)
       const first = await sync()
       assert.deepEqual(first[1].completedDeliverables?.map(d => d.itemNumber).sort(), [101, 102, 103])
       assert.deepEqual(first[2].completedDeliverables?.map(d => d.subject), ['原视频中转报告复核修订'])
@@ -2991,7 +3016,7 @@ describe('coordinator deliverables', () => {
       ('u${n}',${n},'事项${n}',${quote(receipt)},'${bot.id}','done');`)
     const read = () => reader([bot.id, id(2), id(3)], [bot.id])
     const sync = async () => applyWorktreeHierarchy([bot, lead(2), lead(3)], [], [], 3_000_000,
-      [], [], new Map(), await read())[1]
+      [], [], new Map(), await read(), delivHierarchy)[1]
     return { prompt, peer, order, item, read, sync, paths: { domainDbPath, orchestrationDbPath, botItemsDbPath },
       close: () => rmSync(dir, { recursive: true, force: true }) }
   }
@@ -3041,7 +3066,7 @@ describe('coordinator deliverables', () => {
       ]
       const bindings = await createProjectBindingReader(l.paths)(sessions.map(s => s.id), [bot.id, id(5)])
       assert.equal(bindings.messages.some(m => m.id === 'msg_ff'), outbound)
-      return applyWorktreeHierarchy(sessions, [], bindings.messages, opts.now, [], [], new Map(), bindings)
+      return applyWorktreeHierarchy(sessions, [], bindings.messages, opts.now, [], [], new Map(), bindings, delivHierarchy)
     } finally { l.close() }
   }
 
@@ -3218,12 +3243,12 @@ describe('coordinator deliverables', () => {
     const body = '  已完成原片检查。子助手 Codex gpt-6.3-astra high 已复核。\nViewed image\n标题已校正。  '
     const m = { id: 'msg_b', from_handle: ref(2), to_handle: ref(1), type: 'status', created_at: 3000,
       subject: '交回', reply_to: h.id, body }
-    const s = applyWorktreeHierarchy([bot, lead(2)], [], [h, m], opts.now)[1]
+    const s = applyWorktreeHierarchy([bot, lead(2)], [], [h, m], opts.now, [], [], new Map(), undefined, delivHierarchy)[1]
     const store = track(s)
     assert.equal(store.records[s.id].pendingDeliverables![0].summary, body)
     assert.equal(reviewContent(s, store.records[s.id]).text, body)
     assert.equal(buildCards(store, [s], []).cards[0].replyPreview, '已完成原片检查。 标题已校正。')
-    const missing = applyWorktreeHierarchy([bot, lead(2)], [], [h, { ...m, body: null }], opts.now)[1]
+    const missing = applyWorktreeHierarchy([bot, lead(2)], [], [h, { ...m, body: null }], opts.now, [], [], new Map(), undefined, delivHierarchy)[1]
     assert.equal(Object.hasOwn(missing.completedDeliverables![0], 'summary'), false)
   })
 
@@ -3455,7 +3480,7 @@ describe('coordinator deliverables', () => {
     const h = { id: 'msg_1', from_handle: ref(1), to_handle: ref(2), type: 'handoff', created_at: 2000, subject: '复核' }
     for (const subject of ['进度更新：正在处理', '收件回执', '已收到，正在执行', '处理中']) {
       const m = { id: 'msg_2', from_handle: ref(2), to_handle: ref(1), type: 'status', created_at: 3000, subject, reply_to: h.id }
-      const s = applyWorktreeHierarchy([bot, lead(2)], [], [h, m], opts.now)[1]
+      const s = applyWorktreeHierarchy([bot, lead(2)], [], [h, m], opts.now, [], [], new Map(), undefined, delivHierarchy)[1]
       assert.equal(s.completedDeliverables, undefined)
       assert.equal(buildCards(track(s), [s], []).counts.review, 0)
     }
@@ -3538,7 +3563,7 @@ describe('coordinator deliverables', () => {
       const list = [bot, ...[2, 3, 4, 5].map(i => lead(i, { title: '同名主控' }))]
       const bindings = await createProjectBindingReader(l.paths)(list.map(s => s.id), [bot.id])
       assert.equal(bindings.workerThrough?.size, 3)
-      const sessions = applyWorktreeHierarchy(list, [], [], opts.now, [], [], new Map(), bindings)
+      const sessions = applyWorktreeHierarchy(list, [], [], opts.now, [], [], new Map(), bindings, delivHierarchy)
       assert.deepEqual(sessions.filter(s => s.completedDeliverables?.length).map(s => s.id), [id(2)])
       const { cards } = buildCards(reconcileSessions(emptyStore(), sessions, opts).store, sessions, [])
       assert.deepEqual(cards.map(c => c.id).sort(), [bot.id, id(2)])
@@ -3555,7 +3580,7 @@ describe('coordinator deliverables', () => {
         reply_to: 'h' + i, created_at: 2000, subject: '同一主题' }
     ])
     const sessions = applyWorktreeHierarchy([bot, project, other], [], messages, opts.now, [],
-      [{ id: 'exact', coordinator_handle: null, coordinator_orca_session_id: project.id }])
+      [{ id: 'exact', coordinator_handle: null, coordinator_orca_session_id: project.id }], new Map(), undefined, delivHierarchy)
     assert.deepEqual(sessions[1].completedDeliverables?.map(d => d.deliverableKey), ['h0'])
     assert.equal(sessions[2].completedDeliverables, undefined)
   })
@@ -3599,7 +3624,7 @@ describe('coordinator deliverables', () => {
         // Each attempt starts cold so a prior success cannot disguise a failed read.
         const bindings = await createProjectBindingReader(l.paths)(sessions.map(s => s.id), [bot.id])
         assert.deepEqual(bindings.items?.map(item => item.number).sort(), [101, 102, 103, 108])
-        const [, food, toolLead, video] = applyWorktreeHierarchy(sessions, [], [], 300000, [], [], new Map(), bindings)
+        const [, food, toolLead, video] = applyWorktreeHierarchy(sessions, [], [], 300000, [], [], new Map(), bindings, delivHierarchy)
         assert.deepEqual(food.completedDeliverables?.map(d => d.itemNumber).sort(), [101, 102, 103])
         assert.equal(video.isTopLevelItemLead, true)
         assert.equal(video.completedDeliverables?.[0].itemNumber, 108)
@@ -3773,7 +3798,7 @@ describe('coordinator deliverables', () => {
     ]
     const run = [{ id: 'home', coordinator_orca_session_id: bot.id }]
     const check = (b: LiveSession, s: LiveSession, now = 6000) =>
-      applyWorktreeHierarchy([b, s], [], mail, now, [], run)[1].completedDeliverables
+      applyWorktreeHierarchy([b, s], [], mail, now, [], run, new Map(), undefined, delivHierarchy)[1].completedDeliverables
     assert.equal(check(bot, fx)?.[0].deliverableVersion, 'h:m:3000')
     assert.equal(check({ ...bot, turnReviewOwner: 'top_level_briefing' }, fx), undefined)
     assert.equal(check({ ...bot, turnSubmittedAt: 4000 }, fx), undefined)
@@ -4202,7 +4227,7 @@ describe('coordinator deliverables', () => {
         const at = 5500 + i
         insert(at, { typedBy: { by: i ? 'user' : 'device' }, blocks: [{ type }] })
         const directLead = await owner()
-        const enriched = applyWorktreeHierarchy([bot, directLead], [], [], opts.now, [], [], new Map(), await l.read())[1]
+        const enriched = applyWorktreeHierarchy([bot, directLead], [], [], opts.now, [], [], new Map(), await l.read(), delivHierarchy)[1]
         assert.equal(enriched.lastDirectHumanSubmittedAt, at)
         assert.equal(enriched.completedDeliverables?.[0].itemNumber, 103)
         const next = reconcileSessions(prior, [enriched], opts).store.records[id(2)]
@@ -4250,7 +4275,7 @@ describe('coordinator deliverables', () => {
     const cli = { id: 'msg_2', type: 'status', created_at: 4500, from_handle: ref(2), to_handle: ref(1), subject: '核对' }
     const check = (fields: { reply_to?: string; dispatch_id?: string }) => applyWorktreeHierarchy([bot, fx], [],
       [request, cli], 9000, [], [], new Map(), { runs: [],
-        messages: [{ ...cli, ...fields }, { ...cli, deliveryOnly: true }] })[1].completedDeliverables
+        messages: [{ ...cli, ...fields }, { ...cli, deliveryOnly: true }] }, delivHierarchy)[1].completedDeliverables
     assert.equal(check({ reply_to: 'msg_unrelated' }), undefined)
     assert.equal(check({ dispatch_id: 'ctx_1' }), undefined)
     assert.equal(check({ reply_to: request.id })?.[0].deliverableVersion, 'msg_1:msg_2:4500')
@@ -4324,7 +4349,7 @@ test('delivery: split items stay independent if item links temporarily disappear
     sourceKind: 'bot_handoff' as const, fromBotName: '总控', itemNumber: i + 101, deliveredAt: 1000
   }))
   const s = session({ turnReviewOwner: 'agent', completedDeliverables: pending })
-  const opts = { now: 3000, seedExistingDoneOnFirstRun: false }
+  const opts = { now: 3000, seedExistingDoneOnFirstRun: false, includeBotDelegatedDeliverables: true }
   let store = reconcileSessions(emptyStore(), [s], opts).store
   store.records[s.id].approvedDeliverables = { [pending[0].deliverableKey]: { version: pending[0].deliverableVersion, approvedAt: 3100 } }
   store.records[s.id].pendingDeliverables = [pending[1]]
@@ -4339,4 +4364,419 @@ test('delivery: split items stay independent if item links temporarily disappear
   assert.equal(reconcileSessions(store, [later], opts).store.records[first.id].pendingDeliverables, undefined)
   const revision = { ...later, turnDispatchId: 'ctx_108' }
   assert.equal(reconcileSessions(store, [revision], opts).store.records[first.id].bucket, 'review')
+})
+
+describe('default fail-closed: Bot delegated deliverables disabled by default', () => {
+  const mkId = (i: number) => '33333333-3333-4333-8333-' + String(i).padStart(12, '0')
+  const mkRef = (i: number) => 'orca_session_id:' + mkId(i)
+  const defaultOpts = { now: 100_000, seedExistingDoneOnFirstRun: false }
+  const botHome = (extra: Partial<LiveSession> = {}) => session({
+    id: mkId(1), botName: '主控机器人', title: '主控机器人', repo: 'Bots', workspace: '主控机器人',
+    paneKey: 'pane-bot', turnReviewOwner: 'human', turnSubmittedAt: 10_000, updatedAt: 95_000,
+    lastAssistantMessage: '已完成汇总请查看', ...extra
+  })
+
+  test('default: multi-worker item dispatches stay suppressed when done and roll up under Bot while active', () => {
+    const bot = botHome({ rawState: 'done' })
+    const doneWorkers = [2, 3, 4].map(n => session({
+      id: mkId(n), title: '批量盲测子工' + n, paneKey: 'pane-' + n, worktreeId: 'wt-batch',
+      workspace: '研发工作区', rawState: 'done', turnReviewOwner: 'agent', updatedAt: 80_000 + n * 1000,
+      lastAssistantMessage: '盲测已回传上级', turnHasDispatchId: true, turnDispatchId: 'ctx_batch_' + n,
+      turnSenderRelation: 'coordinator', turnSenderSessionId: bot.id
+    }))
+    const activeWorker = session({
+      id: mkId(5), title: '正在执行的子任务', paneKey: 'pane-5', worktreeId: 'wt-active',
+      workspace: '插件工作区', rawState: 'working', turnReviewOwner: 'agent', updatedAt: 96_000,
+      turnHasDispatchId: true, turnDispatchId: 'ctx_active_5',
+      turnSenderRelation: 'coordinator', turnSenderSessionId: bot.id
+    })
+    const bindings: ProjectBindings = {
+      runs: [{ id: 'run_bot', coordinator_orca_session_id: bot.id }],
+      items: [
+        ...doneWorkers.map((w, i) => ({
+          uid: 'item-batch', chat_id: bot.id, title: '通宵批量研发', number: 201,
+          dispatchId: 'ctx_batch_' + (i + 2), handoffs: []
+        })),
+        { uid: 'item-active', chat_id: bot.id, title: '当前排障任务', number: 202,
+          dispatchId: 'ctx_active_5', handoffs: [] }
+      ],
+      dispatches: [
+        ...doneWorkers.map((w, i) => ({
+          id: 'ctx_batch_' + (i + 2), status: 'completed', creator_orca_session_id: bot.id,
+          creator_dispatch_id: null, assignee_orca_session_id: w.id,
+          created_at: 20_000 + i * 1000, completed_at: 80_000 + (i + 2) * 1000, origin_ref: 'bot-item:item-batch'
+        })),
+        { id: 'ctx_active_5', status: 'dispatched', creator_orca_session_id: bot.id,
+          creator_dispatch_id: null, assignee_orca_session_id: activeWorker.id,
+          created_at: 96_000, completed_at: null, origin_ref: 'bot-item:item-active' }
+      ],
+      messages: doneWorkers.map((w, i) => ({
+        id: 'msg_batch_' + (i + 2), type: 'worker_done', dispatch_id: 'ctx_batch_' + (i + 2),
+        created_at: 80_000 + (i + 2) * 1000, body: '盲测结论已汇报总控'
+      }))
+    }
+    const enriched = applyWorktreeHierarchy(
+      [bot, ...doneWorkers, activeWorker],
+      [{ repo: 'Bots', bot: '主控机器人', botHome: true, agents: [{ orcaSessionId: bot.id, paneKey: bot.paneKey }] }],
+      [], 100_000, [], [], new Map(), bindings
+    )
+    for (const w of doneWorkers) {
+      const hit = enriched.find(s => s.id === w.id)!
+      assert.equal(hit.isTopLevelItemLead, undefined)
+      assert.equal(hit.completedDeliverables, undefined)
+    }
+    const liveActive = enriched.find(s => s.id === activeWorker.id)!
+    assert.equal(liveActive.isTopLevelItemLead, undefined)
+    assert.equal(liveActive.isSupervisedWorker, true)
+    assert.equal(liveActive.hasLiveParent, true)
+    const liveBot = enriched.find(s => s.id === bot.id)!
+    assert.equal(liveBot.activeChildCount, 1)
+    assert.deepEqual(liveBot.activeChildIds, [activeWorker.id])
+
+    const res = reconcileSessions(emptyStore(), enriched, defaultOpts)
+    const board = buildCards(res.store, enriched, [])
+    assert.deepEqual(board.counts, { review: 0, working: 1, done: 0 })
+    assert.equal(board.cards[0].id, bot.id)
+    assert.deepEqual(board.cards[0].activeChildren?.map(c => c.id), [activeWorker.id])
+    for (const w of [...doneWorkers, activeWorker]) {
+      assert.equal(res.store.records[w.id].suppressed, true)
+    }
+  })
+
+  test('default: single worker-start --keep-open stays suppressed after worker_done, but later human follow-up enters review', () => {
+    const bot = botHome()
+    const worker = session({
+      id: mkId(10), title: '补丁执行子工', paneKey: 'pane-10', worktreeId: 'wt-patch',
+      workspace: '工作台', rawState: 'done', turnReviewOwner: 'agent', updatedAt: 90_000,
+      lastAssistantMessage: '补丁已落盘并回传总控', turnHasDispatchId: true, turnDispatchId: 'ctx_patch',
+      turnSenderRelation: 'coordinator', turnSenderSessionId: bot.id
+    })
+    const bindings: ProjectBindings = {
+      runs: [{ id: 'run_bot', coordinator_orca_session_id: bot.id }],
+      items: [{ uid: 'item-patch', chat_id: bot.id, title: '应用规则补丁', number: 203, dispatchId: 'ctx_patch', handoffs: [] }],
+      dispatches: [{
+        id: 'ctx_patch', status: 'completed', creator_orca_session_id: bot.id, creator_dispatch_id: null,
+        assignee_orca_session_id: worker.id, created_at: 85_000, completed_at: 90_000, origin_ref: 'bot-item:item-patch'
+      }],
+      messages: [{ id: 'msg_patch', type: 'worker_done', dispatch_id: 'ctx_patch', created_at: 90_000, body: '已完成补丁' }]
+    }
+    const poll1 = applyWorktreeHierarchy([bot, worker], [], [], 95_000, [], [], new Map(), bindings)
+    const st1 = reconcileSessions(emptyStore(), poll1, { ...defaultOpts, now: 95_000 }).store
+    assert.equal(st1.records[worker.id].suppressed, true)
+    assert.ok(!buildCards(st1, poll1, []).cards.some(c => c.id === worker.id))
+
+    // User later opens the retained worker chat and sends a direct follow-up question.
+    const humanFollowUp: LiveSession = {
+      ...worker, rawState: 'done', prompt: '顺便帮我核对一下日志', turnReviewOwner: 'human',
+      turnDeliveryId: 'human-turn-2', turnSubmittedAt: 102_000, lastDirectHumanSubmittedAt: 102_000,
+      turnHasDispatchId: false, turnDispatchId: undefined, turnSenderRelation: undefined, turnSenderSessionId: undefined,
+      lastAssistantMessage: '日志核对完毕，没有报错。', updatedAt: 105_000
+    }
+    const poll2 = applyWorktreeHierarchy([bot, humanFollowUp], [], [], 106_000, [], [], new Map(), bindings)
+    const st2 = reconcileSessions(st1, poll2, { ...defaultOpts, now: 106_000 })
+    const card = buildCards(st2.store, poll2, []).cards.find(c => c.id === worker.id)
+    assert.equal(card?.bucket, 'review')
+    assert.equal(card?.replyPreview, '日志核对完毕，没有报错。')
+  })
+
+  test('default: reused persistent coordinator --terminal dispatch stays out of review without disturbing parallel human work or mixed-interleave', () => {
+    const bot = botHome()
+    const coord = session({
+      id: mkId(20), title: '业务主控调度台', paneKey: 'pane-20', worktreeId: 'wt-biz',
+      workspace: '业务项目', rawState: 'done', turnReviewOwner: 'human', updatedAt: 91_000,
+      prompt: '新建一个分析子会话拉取统计', turnSubmittedAt: 88_000, lastDirectHumanSubmittedAt: 88_000,
+      lastAssistantMessage: '子会话正在拉取数据，完成后立刻汇总。'
+    })
+    const subChild = session({
+      id: mkId(21), title: '数据复盘子会话', paneKey: 'pane-21', worktreeId: 'wt-biz-sub',
+      workspace: '子任务区', rawState: 'working', turnReviewOwner: 'agent', updatedAt: 92_000
+    })
+    const bindings: ProjectBindings = {
+      runs: [{ id: 'run_bot', coordinator_orca_session_id: bot.id }],
+      items: [{ uid: 'item-clean', chat_id: bot.id, title: '清理磁盘目录', number: 204, dispatchId: 'ctx_clean', handoffs: [] }],
+      dispatches: [{
+        id: 'ctx_clean', status: 'completed', creator_orca_session_id: bot.id, creator_dispatch_id: null,
+        assignee_orca_session_id: coord.id, created_at: 85_000, completed_at: 90_000, origin_ref: 'bot-item:item-clean'
+      }],
+      messages: [{ id: 'msg_clean', type: 'worker_done', dispatch_id: 'ctx_clean', created_at: 90_000, body: 'Cleaned old directories.' }]
+    }
+    // Coordinator has a completed Bot --terminal dispatch AND an active human task with 1 child -> stays working!
+    const poll1 = applyWorktreeHierarchy(
+      [bot, coord, subChild],
+      [{ agents: [{ orcaSessionId: coord.id, paneKey: coord.paneKey, children: [{ orcaSessionId: subChild.id, state: 'working' }] }] }],
+      [], 95_000, [], [], new Map(), bindings
+    )
+    const st1 = reconcileSessions(emptyStore(), poll1, { ...defaultOpts, now: 95_000 }).store
+    const coordCard1 = buildCards(st1, poll1, []).cards.find(c => c.id === coord.id)
+    assert.equal(coordCard1?.bucket, 'working')
+    assert.deepEqual(coordCard1?.activeChildren?.map(c => c.id), [subChild.id])
+
+    // Mixed-interleave protection: an unconfirmed human review on the coordinator survives a later Bot --terminal dispatch!
+    const humanDone = { ...coord, updatedAt: 98_000, turnDeliveryId: 'human-d1', lastAssistantMessage: '统计复盘最终结论已出炉。' }
+    const poll2 = applyWorktreeHierarchy([bot, humanDone, { ...subChild, rawState: 'done' }], [], [], 99_000, [], [], new Map(), bindings)
+    const st2 = reconcileSessions(st1, poll2, { ...defaultOpts, now: 99_000 }).store
+    assert.equal(buildCards(st2, poll2, []).cards.find(c => c.id === coord.id)?.bucket, 'review')
+
+    const botInterleave: LiveSession = {
+      ...humanDone, prompt: 'You are working inside Orca, a multi-agent IDE. Your task ID is: task_bg',
+      isDispatchedWorkerPrompt: true, turnReviewOwner: 'agent', turnDeliveryId: 'bot-d2',
+      turnHasDispatchId: true, turnDispatchId: 'ctx_clean_2', turnSenderRelation: 'coordinator', turnSenderSessionId: bot.id,
+      lastAssistantMessage: '后台磁盘任务已回传', updatedAt: 105_000
+    }
+    const poll3 = applyWorktreeHierarchy([bot, botInterleave], [], [], 106_000, [], [], new Map(), bindings)
+    const st3 = reconcileSessions(st2, poll3, { ...defaultOpts, now: 106_000 }).store
+    const preservedCard = buildCards(st3, poll3, []).cards.find(c => c.id === coord.id)
+    assert.equal(preservedCard?.bucket, 'review')
+    assert.equal(preservedCard?.replyPreview, '统计复盘最终结论已出炉。')
+  })
+
+  test('default: Bot cross-session question and handoff internal checks stay suppressed', () => {
+    const bot = botHome()
+    const peerMain = session({
+      id: mkId(30), title: '治理常驻主控', paneKey: 'pane-30', worktreeId: 'wt-gov',
+      workspace: '知识区', rawState: 'done', turnReviewOwner: 'agent', updatedAt: 92_000,
+      lastAssistantMessage: '已完成清理前核验并汇报总控'
+    })
+    const bindings: ProjectBindings = {
+      runs: [{ id: 'run_bot', coordinator_orca_session_id: bot.id }],
+      drivers: [{ id: bot.id, at: 10_000, human: 1 }],
+      messages: [
+        { id: 'msg_q1', type: 'question', from_handle: mkRef(1), to_handle: mkRef(30), subject: '清理前核验', created_at: 80_000 },
+        { id: 'msg_r1', type: 'status', from_handle: mkRef(30), to_handle: 'run:run_bot', reply_to: 'msg_q1', body: '核验完毕', created_at: 92_000 }
+      ]
+    }
+    const enriched = applyWorktreeHierarchy(
+      [bot, peerMain],
+      [{ repo: 'Bots', bot: '主控机器人', botHome: true, agents: [{ orcaSessionId: bot.id, paneKey: bot.paneKey }] }],
+      [], 100_000, [], [], new Map(), bindings
+    )
+    assert.equal(enriched[1].completedDeliverables, undefined)
+    const st = reconcileSessions(emptyStore(), enriched, defaultOpts).store
+    assert.equal(st.records[peerMain.id].suppressed, true)
+    assert.ok(!buildCards(st, enriched, []).cards.some(c => c.id === peerMain.id))
+  })
+
+  test('upgrade migration: clears persisted v0.2.0 bot_item_lead and bot_handoff cards while preserving human reviews, working state, preservedReview, blocked/waiting, manual reopen, and briefings', () => {
+    const itemLead = session({ id: mkId(40), title: '旧子工卡', rawState: 'done', turnReviewOwner: 'agent', updatedAt: 50_000, lastAssistantMessage: '旧子工输出' })
+    const handoffCard = session({ id: mkId(41), title: '旧核验卡', rawState: 'done', turnReviewOwner: 'agent', updatedAt: 40_000, lastAssistantMessage: '旧核验输出' })
+    const reusedWorking = session({ id: mkId(42), title: '业务主控', rawState: 'done', activeChildCount: 1, turnReviewOwner: 'human', updatedAt: 91_000, lastAssistantMessage: '正在跑子任务' })
+    const preservedHuman = session({ id: mkId(43), title: '混合插队主控', rawState: 'done', turnReviewOwner: 'agent', updatedAt: 92_000, lastAssistantMessage: '后台回执' })
+    const viewedHuman = session({ id: mkId(44), title: '已看本人对话', rawState: 'done', turnReviewOwner: 'human', turnDeliveryId: 'hd-44', updatedAt: 60_000, lastAssistantMessage: '本人提问已看回复' })
+    const blockedWorker = session({ id: mkId(45), title: '阻塞子工', rawState: 'waiting', turnReviewOwner: 'agent', updatedAt: 93_000, lastAssistantMessage: '请授权继续' })
+    const reopenedCard = session({ id: mkId(46), title: '手动重开主控', rawState: 'done', turnReviewOwner: 'agent', turnDeliveryId: 'mr-46', updatedAt: 70_000, lastAssistantMessage: '重开检查正文' })
+    const corruptGhost = session({ id: mkId(47), title: '缺基线旧卡', rawState: 'done', turnReviewOwner: 'agent', updatedAt: 30_000, lastAssistantMessage: '历史日志' })
+    const briefingCard = session({ id: mkId(48), title: '定时简报', rawState: 'done', turnReviewOwner: 'top_level_briefing', turnDeliveryId: 'br-48', updatedAt: 94_000, lastAssistantMessage: '早间简报已生成' })
+
+    const makeDeliv = (key: string, kind: 'bot_item_lead' | 'bot_handoff', at: number) => ({
+      deliverableKey: key, deliverableVersion: key + ':v1:' + at, subject: '内部交办', summary: '交办回传正文',
+      deliveredAt: at, fromBotName: '主控机器人', fromBotSessionId: mkId(1), sourceKind: kind
+    })
+    const viewedVer = computeReviewVersion(viewedHuman.id, computeReplyVersion(viewedHuman), [])
+    const v020Store: PersistedReviewStore = {
+      version: 1, bootstrapped: true, delegationMigrationV3: true,
+      records: {
+        [itemLead.id]: {
+          id: itemLead.id, bucket: 'review', suppressed: false, lastRawState: 'done', lastUpdatedAt: 50_000,
+          lastReplyHash: hashText(itemLead.lastAssistantMessage), reviewSinceAt: 50_000, completedAt: null,
+          completedTurnAt: null, completedReplyHash: null, lastSeenAt: 90_000,
+          approvedDeliverables: { 'item:prev:ctx_prev': { version: 'ctx_prev:1000:msg_prev', approvedAt: 20_000 } },
+          pendingDeliverables: [makeDeliv('item:u201:ctx_201', 'bot_item_lead', 50_000)],
+          deliveryBase: { bucket: 'done', suppressed: true, reviewSinceAt: null, running: false }
+        },
+        [handoffCard.id]: {
+          id: handoffCard.id, bucket: 'review', suppressed: false, lastRawState: 'done', lastUpdatedAt: 40_000,
+          lastReplyHash: hashText(handoffCard.lastAssistantMessage), reviewSinceAt: 40_000, completedAt: null,
+          completedTurnAt: null, completedReplyHash: null, lastSeenAt: 90_000,
+          pendingDeliverables: [makeDeliv('msg_old_q', 'bot_handoff', 40_000)],
+          deliveryBase: { bucket: 'done', suppressed: true, reviewSinceAt: null, running: false }
+        },
+        [reusedWorking.id]: {
+          id: reusedWorking.id, bucket: 'review', suppressed: false, lastRawState: 'done', lastUpdatedAt: 91_000,
+          lastReplyHash: hashText(reusedWorking.lastAssistantMessage), reviewSinceAt: 90_000, completedAt: null,
+          completedTurnAt: null, completedReplyHash: null, lastSeenAt: 91_000,
+          pendingDeliverables: [makeDeliv('item:u204:ctx_204', 'bot_item_lead', 90_000)],
+          deliveryBase: { bucket: 'working', reviewSinceAt: null, running: true }
+        },
+        [preservedHuman.id]: {
+          id: preservedHuman.id, bucket: 'review', suppressed: false, lastRawState: 'done', lastUpdatedAt: 92_000,
+          lastReplyHash: hashText(preservedHuman.lastAssistantMessage), reviewSinceAt: 91_500, completedAt: null,
+          completedTurnAt: null, completedReplyHash: null, lastSeenAt: 92_000,
+          reviewOrigin: 'human',
+          viewedVersion: 'r:stale-with-delivery',
+          viewedAt: 91_800,
+          preservedReview: {
+            reviewSinceAt: 65_000, replyVersion: 'd:hd-43:orig', replyHash: hashText('用户未确认原回复'),
+            replyPreview: '用户未确认原回复', deliveryId: 'hd-43', updatedAt: 65_000
+          },
+          pendingDeliverables: [makeDeliv('item:u205:ctx_205', 'bot_item_lead', 91_500)],
+          deliveryBase: { bucket: 'review', suppressed: false, reviewSinceAt: 65_000, running: false }
+        },
+        [viewedHuman.id]: {
+          id: viewedHuman.id, bucket: 'review', suppressed: false, lastRawState: 'done', lastUpdatedAt: 60_000,
+          lastReplyHash: hashText(viewedHuman.lastAssistantMessage), reviewSinceAt: 60_000, reviewOrigin: 'human',
+          reviewDeliveryId: 'hd-44', reviewReplyVersion: computeReplyVersion(viewedHuman),
+          reviewReplyPreview: viewedHuman.lastAssistantMessage, viewedVersion: viewedVer, viewedAt: 61_000,
+          completedAt: null, completedTurnAt: null, completedReplyHash: null, lastSeenAt: 90_000
+        },
+        [blockedWorker.id]: {
+          id: blockedWorker.id, bucket: 'review', suppressed: false, lastRawState: 'waiting', lastUpdatedAt: 93_000,
+          lastReplyHash: hashText(blockedWorker.lastAssistantMessage), reviewSinceAt: 93_000, reviewOrigin: 'decision',
+          completedAt: null, completedTurnAt: null, completedReplyHash: null, lastSeenAt: 93_000,
+          pendingDeliverables: [makeDeliv('item:u206:ctx_206', 'bot_item_lead', 90_000)],
+          deliveryBase: { bucket: 'review', suppressed: false, reviewSinceAt: 93_000, running: false }
+        },
+        [reopenedCard.id]: {
+          id: reopenedCard.id, bucket: 'review', suppressed: false, lastRawState: 'done', lastUpdatedAt: 70_000,
+          lastReplyHash: hashText(reopenedCard.lastAssistantMessage), reviewSinceAt: 75_000, reviewOrigin: 'manual_reopen',
+          manualReopenAt: 75_000, manualReopenDeliveryId: 'mr-46', manualReopenReplyHash: hashText(reopenedCard.lastAssistantMessage),
+          completedAt: null, completedTurnAt: null, completedReplyHash: null, lastSeenAt: 90_000,
+          pendingDeliverables: [makeDeliv('item:u207:ctx_207', 'bot_item_lead', 68_000)],
+          deliveryBase: { bucket: 'review', suppressed: false, reviewSinceAt: 75_000, running: false }
+        },
+        [corruptGhost.id]: {
+          id: corruptGhost.id, bucket: 'review', suppressed: false, lastRawState: 'done', lastUpdatedAt: 30_000,
+          lastReplyHash: hashText(corruptGhost.lastAssistantMessage), reviewSinceAt: 30_000, completedAt: null,
+          completedTurnAt: null, completedReplyHash: null, lastSeenAt: 90_000,
+          pendingDeliverables: [makeDeliv('msg_ghost', 'bot_handoff', 30_000)]
+        },
+        [briefingCard.id]: {
+          id: briefingCard.id, bucket: 'review', suppressed: false, lastRawState: 'done', lastUpdatedAt: 94_000,
+          lastReplyHash: hashText(briefingCard.lastAssistantMessage), reviewSinceAt: 94_000, completedAt: null,
+          completedTurnAt: null, completedReplyHash: null, lastSeenAt: 94_000,
+          pendingDeliverables: [makeDeliv('msg_old_brief', 'bot_handoff', 80_000)],
+          deliveryBase: { bucket: 'done', suppressed: true, reviewSinceAt: null, running: false }
+        }
+      }
+    }
+
+    const sessions = [itemLead, handoffCard, reusedWorking, preservedHuman, viewedHuman, blockedWorker, reopenedCard, corruptGhost, briefingCard]
+    const migrated = reconcileSessions(v020Store, sessions, defaultOpts)
+    const board = buildCards(migrated.store, sessions, [])
+    const byId = new Map(board.cards.map(c => [c.id, c]))
+
+    // 1 & 2 & 8: leaked Bot deliverables cleanly suppressed; historical approvals retained!
+    assert.equal(byId.has(itemLead.id), false)
+    assert.equal(migrated.store.records[itemLead.id].suppressed, true)
+    assert.equal(migrated.store.records[itemLead.id].pendingDeliverables, undefined)
+    assert.equal(migrated.store.records[itemLead.id].approvedDeliverables?.['item:prev:ctx_prev']?.approvedAt, 20_000)
+    assert.equal(byId.has(handoffCard.id), false)
+    assert.equal(migrated.store.records[handoffCard.id].suppressed, true)
+    assert.equal(byId.has(corruptGhost.id), false)
+    assert.equal(migrated.store.records[corruptGhost.id].suppressed, true)
+
+    // 3: reused persistent coordinator returns to working!
+    assert.equal(byId.get(reusedWorking.id)?.bucket, 'working')
+    assert.equal(migrated.store.records[reusedWorking.id].pendingDeliverables, undefined)
+
+    // 4: preservedReview survives with original human preview, and stale delivery viewedVersion is cleared!
+    assert.equal(byId.get(preservedHuman.id)?.bucket, 'review')
+    assert.equal(byId.get(preservedHuman.id)?.replyPreview, '用户未确认原回复')
+    assert.equal(byId.get(preservedHuman.id)?.viewed, false)
+    assert.equal(migrated.store.records[preservedHuman.id].viewedVersion, undefined)
+
+    // 5: pure human viewed card stays untouched (viewed + exact viewedAt)!
+    assert.equal(byId.get(viewedHuman.id)?.bucket, 'review')
+    assert.equal(byId.get(viewedHuman.id)?.viewed, true)
+    assert.equal(byId.get(viewedHuman.id)?.viewedAt, 61_000)
+
+    // 6: blocked/waiting worker remains pinned at top of review!
+    assert.equal(board.cards[0].id, blockedWorker.id)
+    assert.equal(board.cards[0].needsDecision, true)
+    assert.equal(board.cards[0].bucket, 'review')
+
+    // 7: manual reopen stays in review!
+    assert.equal(byId.get(reopenedCard.id)?.bucket, 'review')
+    assert.equal(migrated.store.records[reopenedCard.id].reviewOrigin, 'manual_reopen')
+
+    // 9: genuine top_level_briefing is NOT falsely swallowed during migration!
+    assert.equal(byId.get(briefingCard.id)?.bucket, 'review')
+    assert.equal(byId.get(briefingCard.id)?.replyPreview, '早间简报已生成')
+  })
+
+  test('upgrade migration with default seedExistingDoneOnFirstRun=true preserves >10m briefings, missing-deliveryBase human replies, and survives an initial unverified poll across reload', () => {
+    const now = 10_000_000
+    const defaultSeedOpts = { now, seedExistingDoneOnFirstRun: true }
+    const makeDeliv = (key: string, at: number) => ({
+      deliverableKey: key, deliverableVersion: key + ':v1:' + at, subject: '旧交办', summary: '交办正文',
+      deliveredAt: at, fromBotName: '主控机器人', fromBotSessionId: mkId(1), sourceKind: 'bot_handoff' as const
+    })
+
+    // Case A: v0.2.0 had a pending bot_handoff and later produced a top_level_briefing 120 minutes ago (deliveryBase was done+suppressed).
+    const briefingOld = session({
+      id: mkId(50), title: '晨间定时简报', rawState: 'done', turnReviewOwner: 'top_level_briefing',
+      turnDeliveryId: 'br-50', updatedAt: now - 120 * 60_000, lastAssistantMessage: '120分钟前的定时简报正文'
+    })
+    // Case B: corrupt legacy record missing deliveryBase & reviewOrigin whose real owner is human 60 minutes ago.
+    const missingBaseHuman = session({
+      id: mkId(51), title: '缺基线本人对话', rawState: 'done', turnReviewOwner: 'human',
+      turnDeliveryId: 'hm-51', updatedAt: now - 60 * 60_000, lastAssistantMessage: '60分钟前的本人有效回复'
+    })
+    // Control C: genuine agent worker from 120 minutes ago -> must STILL be suppressed cleanly, with migration flag cleared.
+    const oldAgent = session({
+      id: mkId(52), title: '旧代理子工', rawState: 'done', turnReviewOwner: 'agent',
+      turnDeliveryId: 'ag-52', updatedAt: now - 120 * 60_000, lastAssistantMessage: '已回传上级'
+    })
+
+    const v020Store: PersistedReviewStore = {
+      version: 1, bootstrapped: true, delegationMigrationV3: true,
+      records: {
+        [briefingOld.id]: {
+          id: briefingOld.id, bucket: 'review', suppressed: false, lastRawState: 'done',
+          lastUpdatedAt: briefingOld.updatedAt, lastReplyHash: hashText(briefingOld.lastAssistantMessage),
+          reviewSinceAt: now - 150 * 60_000, completedAt: null, completedTurnAt: null, completedReplyHash: null,
+          lastSeenAt: now - 10_000,
+          pendingDeliverables: [makeDeliv('msg_br_old', now - 150 * 60_000)],
+          deliveryBase: { bucket: 'done', suppressed: true, reviewSinceAt: null, running: false }
+        },
+        [missingBaseHuman.id]: {
+          id: missingBaseHuman.id, bucket: 'review', suppressed: false, lastRawState: 'done',
+          lastUpdatedAt: missingBaseHuman.updatedAt, lastReplyHash: hashText(missingBaseHuman.lastAssistantMessage),
+          reviewSinceAt: missingBaseHuman.updatedAt, completedAt: null, completedTurnAt: null, completedReplyHash: null,
+          lastSeenAt: now - 10_000,
+          pendingDeliverables: [makeDeliv('msg_hm_old', now - 90 * 60_000)]
+        },
+        [oldAgent.id]: {
+          id: oldAgent.id, bucket: 'review', suppressed: false, lastRawState: 'done',
+          lastUpdatedAt: oldAgent.updatedAt, lastReplyHash: hashText(oldAgent.lastAssistantMessage),
+          reviewSinceAt: oldAgent.updatedAt, completedAt: null, completedTurnAt: null, completedReplyHash: null,
+          lastSeenAt: now - 10_000,
+          pendingDeliverables: [makeDeliv('msg_ag_old', oldAgent.updatedAt)],
+          deliveryBase: { bucket: 'done', suppressed: true, reviewSinceAt: null, running: false }
+        }
+      }
+    }
+
+    // Direct upgrade poll (ledger readable immediately):
+    const direct = reconcileSessions(v020Store, [briefingOld, missingBaseHuman, oldAgent], defaultSeedOpts)
+    const directCards = new Map(buildCards(direct.store, [briefingOld, missingBaseHuman, oldAgent], []).cards.map(c => [c.id, c]))
+    assert.equal(directCards.get(briefingOld.id)?.bucket, 'review')
+    assert.equal(directCards.get(briefingOld.id)?.replyPreview, '120分钟前的定时简报正文')
+    assert.equal(direct.store.records[briefingOld.id].migratedFromDeliveryOverlay, undefined)
+    assert.equal(directCards.get(missingBaseHuman.id)?.bucket, 'review')
+    assert.equal(directCards.get(missingBaseHuman.id)?.replyPreview, '60分钟前的本人有效回复')
+    assert.equal(direct.store.records[missingBaseHuman.id].migratedFromDeliveryOverlay, undefined)
+    assert.equal(directCards.has(oldAgent.id), false)
+    assert.equal(direct.store.records[oldAgent.id].suppressed, true)
+    assert.equal(direct.store.records[oldAgent.id].migratedFromDeliveryOverlay, undefined)
+
+    // Case C: First poll after upgrade hits unreadable ledger (`unverified`), persists & reloads, then second poll recovers:
+    const unverifiedList = [briefingOld, missingBaseHuman, oldAgent].map(s => ({ ...s, turnReviewOwner: 'unverified' as const }))
+    const poll1 = reconcileSessions(v020Store, unverifiedList, defaultSeedOpts).store
+    assert.equal(poll1.records[briefingOld.id].pendingDeliverables, undefined)
+    assert.equal(poll1.records[briefingOld.id].migratedFromDeliveryOverlay, true)
+    assert.equal(poll1.records[missingBaseHuman.id].migratedFromDeliveryOverlay, true)
+
+    const reloaded = normalizeStore(JSON.parse(JSON.stringify(poll1)))
+    assert.equal(reloaded.records[briefingOld.id].migratedFromDeliveryOverlay, true)
+    assert.equal(reloaded.records[missingBaseHuman.id].migratedFromDeliveryOverlay, true)
+
+    const poll2 = reconcileSessions(reloaded, [briefingOld, missingBaseHuman, oldAgent], { now: now + 5_000, seedExistingDoneOnFirstRun: true })
+    const recoveredCards = new Map(buildCards(poll2.store, [briefingOld, missingBaseHuman, oldAgent], []).cards.map(c => [c.id, c]))
+    assert.equal(recoveredCards.get(briefingOld.id)?.bucket, 'review')
+    assert.equal(recoveredCards.get(missingBaseHuman.id)?.bucket, 'review')
+    assert.equal(recoveredCards.has(oldAgent.id), false)
+    assert.equal(poll2.store.records[briefingOld.id].migratedFromDeliveryOverlay, undefined)
+    assert.equal(poll2.store.records[missingBaseHuman.id].migratedFromDeliveryOverlay, undefined)
+    assert.equal(poll2.store.records[oldAgent.id].migratedFromDeliveryOverlay, undefined)
+  })
 })

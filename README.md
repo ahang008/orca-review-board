@@ -6,22 +6,21 @@
 
 ## 核心体验
 
-1. **同一任务续办自动退出待审**
-   - **总控自动修订与多跳续办**：总控在同一事项上发起新一轮修订或续办时，只挂起该对应事项的旧交付；如果该主控当前没有其他待审事项，卡片会自动离开「待我审查」并切回「进行中」，不再需要你先手动点「确认完成」。若同一主控下还有其他独立待审交付，卡片继续留在「待我审查」，等你确认当前待审项后，仍在执行的修订会自动回到「进行中」。
-   - **本人直接续发或快捷回复**：你在同一主控对话直接发送新消息或通过看板快捷回复时，会移除该会话中严格早于发送时间的旧待审交付，仅保留同时或更晚到达的并行交付；若无剩余待审则立刻进入「进行中」。
-   - 单纯点开查看、空草稿、发送失败、定时巡检或无关后台回执都不会误清待审。
+1. **谁派的活归谁审，默认零噪音聚焦本人待审（`v0.2.1` 强化）**
+   - 只有你本人直接发出的对话、快捷回复、顶层定时简报、手动「移回待审」，以及处于 `blocked` / `waiting` 必须由你本人拍板授权的会话，才会进入你的「待我审查」。
+   - 由 Bot 通过编排任务（如 `worker-start`、复用常驻主控回合）或跨会话内部核验派发、且结果回传给发单 Bot 验收的子任务和主控回合，默认只归发单 Bot 汇总，不再单独投影为下游待审卡片；运行中的子任务会收拢在发单 Bot 的「进行中」卡片下方方便一键直达。
+   - 若你在原本由 Bot 拉起并保留打开的子会话里亲自追问，或在常驻主控里本人直接提问中途遭遇后台任务插队，你的真实提问与未确认回复均会完整保留在「待我审查」中，绝不被误吞。
+   - 升级到 `v0.2.1` 后，此前因 Bot 派发交付投影滞留在本地存储中的非本人待审卡片会在首次刷新时自动清出，同时完整保留你本人的未审回复、已看记录、阻塞置顶与手动移回待审状态。
 2. **「进行中」子助手逐项直达，主控空闲可随时对话**
-   - 正在运行的主控卡片下会逐条列出每个活跃子助手的名称、状态（进行中 / 待启动 / 需你拍板）、所用助手与跨工作区来源（同名子助手自动附短编号区分），每条都有独立的「去查看」按钮，点一下直接跳进对应子助手会话。
-   - 跳转前会重新核对子助手归属与目标工作区，避免误跳或点进已结束的旧行；当主控本身空闲而子助手仍在执行时，卡片会显示「可对话」标记与「和主控说话」快捷回复入口，随时可以继续和主控沟通。
-3. **新回传与独立待审不丢**
-   - 续办或修订完成后，新的正式回传或交付会以「未看」状态重新回到「待我审查」。
-   - 同一主控下的并行交付、其他独立待审、标红置顶的「需你拍板」阻塞项，以及你手动「移回待审」的记录都会完整保留，互不干扰；同一会话里多项待修订任务同时推进时各自独立收口，短暂漏读也不会让已确认的旧版复活或吞掉新一轮结果。
-4. **「已看 / 未看」与「确认完成」分开，待审保持主控单卡聚焦**
-   - 点击「去查看」并确认真的切入原工作区和目标对话后，卡片仅标记为「已看」而不自动消除，直到你回复续办或手动点击「确认完成」；「已完成」模块默认隐藏，可在插件设置中随时打开查看或移回待审。
-   - 「待我审查」保持每个负责主控一张简洁卡片，不堆叠下级明细；卡片摘要仅在预览层过滤内部流程日志与本机目录前缀，点击「看全文」优先展示未经预览裁剪的交付正文或对话最新回复（普通超长回复会截断至 4000 字并提示点「去查看」回原对话阅读；极少数历史记录无完整正文时仅展示已保存摘要）。
-5. **大容量本地存储与刷新失败自动恢复**
-   - 本地审查状态改用压缩与双槽分段写入（`review-store-v1-gzip`），首次保存前自动兼容读取旧版 `review-store-v1` 且保留旧键不动，避免历史会话增长触及 256 KiB 单值存储限制；超大面板快照推送自动降级为短通知拉取。
-   - 后台刷新、工作区切换与设置变更中的异步错误均已接入捕获处理：同步或写入失败时会记录日志并保留上一次成功视图，后续轮询或手动刷新会重试恢复；若再次读取时错误仍未恢复，面板顶部会显示错误提示。
+   - 正在运行的主控或 Bot 卡片下会逐条列出每个活跃子助手的名称、状态（进行中 / 待启动 / 需你拍板）、所用助手与跨工作区来源（同名子助手自动附短编号区分），每条都有独立的「去查看」按钮，点一下直接跳进对应子助手会话。
+   - 跳转前会重新核对子助手归属与目标工作区，区分普通托管项目工作区与 Bot 主聊天，避免误跳或点进已结束的旧行；当主控本身空闲而子助手仍在执行时，卡片会显示「可对话」标记与「和主控说话」快捷回复入口。
+3. **「已看 / 未看」与「确认完成」分开，续办自动退出待审**
+   - 点击「去查看」并确认真的切入原工作区和目标对话后，卡片仅标记为「已看」而不自动消除，直到你亲自回复续办或手动点击「确认完成」；「已完成」模块默认隐藏，可在插件设置中随时打开查看或移回待审。
+   - 你在同一对话直接发送新消息或通过看板快捷回复时，卡片立即切回「进行中」，新回复到达后重新以「未看」回到「待我审查」；单纯点开查看、空草稿、发送失败或无关后台日志都不会误清待审。
+   - 卡片摘要仅在预览层过滤内部流程日志与本机目录前缀，点击「看全文」优先展示未经预览裁剪的正文（超长普通回复会截断至 4000 字并提示点「去查看」回原对话阅读）。
+4. **大容量本地存储与停用/刷新失败自动保护**
+   - 本地审查状态采用压缩与双槽分段写入（`review-store-v1-gzip`），首次保存前自动兼容读取旧版 `review-store-v1` 且保留旧键不动，避免历史会话增长触及 256 KiB 单值存储限制；超大面板快照推送自动降级为短通知拉取。
+   - 后台刷新、工作区切换与设置变更中的异步错误均已接入捕获处理：同步或写入失败时会记录日志并保留上一次成功视图，后续轮询或手动刷新会重试恢复；插件停用及快速连续重载时会共用并串联排空等待，确保在途写盘完整落盘后再退出。
 
 ## 安装与更新（无需 npx，无需手动编译）
 
@@ -41,8 +40,8 @@ Agent 会调用 Orca 官方插件命令列出本插件申请的 6 项本地权�
 # 安装最新正式版本标签
 orca plugin install ahang008/orca-review-board
 
-# 指定安装 v0.2.0
-orca plugin install ahang008/orca-review-board@v0.2.0
+# 指定安装 v0.2.1
+orca plugin install ahang008/orca-review-board@v0.2.1
 ```
 
 首次安装包含后台状态同步进程的插件时，Orca 会先安全拦截并打印权限清单与一条带 `--approve <指纹>` 的确认命令；核对无误后执行该确认命令即可启用。
@@ -53,7 +52,7 @@ orca plugin install ahang008/orca-review-board@v0.2.0
 orca plugin update ahang008.review-board
 ```
 
-`v0.2.0` 与 `v0.1.0` 保持完全相同的 6 项本地权限、执行级别、命令、快捷键与面板声明。通过 Git 版本标签从 `ahang008/orca-review-board` 安装的用户运行上述更新命令可在既有授权下直接升级；如果是通过本地开发目录、文件夹安装或锁定具体提交安装，请按对应安装方式手动更新。
+`v0.2.1` 与 `v0.2.0`、`v0.1.0` 保持完全相同的 6 项本地权限、执行级别、命令、快捷键、面板与设置项声明，不会触发重新授权。通过 Git 版本标签从 `ahang008/orca-review-board` 安装的用户运行上述更新命令可在既有授权下直接升级；如果是通过本地开发目录、文件夹安装或锁定具体提交安装，请按对应安装方式手动更新。
 
 ### 方式三：图形界面安装
 
@@ -79,13 +78,14 @@ orca plugin update ahang008.review-board
 
 ### 3. 回退程序与数据边界
 
-如需将插件程序回退到 `v0.1.0`，可执行：
+如需将插件程序回退到 `v0.2.0`，可执行：
 
 ```bash
-orca plugin install ahang008/orca-review-board@v0.1.0
+orca plugin install ahang008/orca-review-board@v0.2.0
 ```
 
-**注意区分程序回退与数据恢复**：`v0.2.0` 将新的审查记录写入 `review-store-v1-gzip`（保留升级前的 `review-store-v1` 不改写），而旧版 `v0.1.0` 仅读取 `review-store-v1`，不能读取 `review-store-v1-gzip`。因此，降级到 `v0.1.0` 只会回退插件程序，**不会恢复在 `v0.2.0` 期间新记录的已看或完成状态**（升级前留在 `review-store-v1` 中的旧状态不受影响）。如需保留新版记录，请在降级前先备份插件本地存储目录，或等待后续前向修复版本升级。
+- **回退至 `v0.2.0`**：`v0.2.1` 与 `v0.2.0` 使用同一套 `review-store-v1-gzip` 存储格式，且 `v0.2.1` 升级清理时保留了历史已签收记录（`approvedDeliverables`）；回退到 `v0.2.0` 后会恢复 `v0.2.0` 默认将 Bot 派发交付投影到待审的行为。
+- **回退至 `v0.1.0`**：旧版 `v0.1.0` 仅读取 `review-store-v1`，不能读取 `v0.2.x` 写入的 `review-store-v1-gzip`。降级到 `v0.1.0` 只会回退插件程序，**不会恢复在 `v0.2.x` 期间新记录的已看或完成状态**；如需保留新版记录，请在降级前先备份插件本地存储目录。
 
 ## 插件设置项
 
@@ -104,12 +104,12 @@ orca plugin install ahang008/orca-review-board@v0.1.0
 
 **Review Board for Orca** adds a persistent **Needs Review** and **Working** queue in Orca's right sidebar and status bar so finished agent turns never slip through the cracks across multiple workspaces and orchestrated worker trees.
 
-### What's New in `v0.2.0`
+### What's New in `v0.2.1`
 
-- **Same-Task Follow-Ups Retire Old Reviews Automatically**: Coordinator revisions and multi-hop follow-ups suspend only the matching item's prior delivery (leaving the card in Needs Review if other pending deliveries remain, then returning to Working once those are signed). Direct human follow-ups or board quick replies retire earlier pending deliveries in the same session while keeping concurrent or newer deliveries intact. Passive views, empty drafts, failed sends, and background pings never clear your queue.
-- **Direct Per-Child Jump in Working View**: Working coordinator cards list every active sub-agent with its status, agent type, workspace tag, and its own **Open** button (re-verifying membership and workspace before jumping). When the coordinator is idle while sub-agents run, you can chat with the coordinator directly from the card.
-- **New Replies & Independent Reviews Never Dropped**: New deliveries return unread to Needs Review while parallel items, unrelated reviews, explicit decision blockers, and manual reopens stay intact. Concurrent revisions on the same session close independently in either order.
-- **Viewed vs. Completed & Recoverable Storage**: Opening a conversation verifies focus and marks it **Viewed** without auto-completing. State uses compressed double-buffered chunks (`review-store-v1-gzip`, migrating legacy `review-store-v1` on first save); background refresh errors are caught and logged while preserving the last good snapshot for later polling or manual refresh recovery.
+- **Strict "Whoever Dispatched It Reviews It" by Default**: Bot-dispatched workers (including multi-worker item runs, retained `--keep-open` workers, reused persistent coordinator `--terminal` turns, and cross-session Bot internal check/question handoffs) are no longer projected into your personal **Needs Review** queue by default. Active workers roll up cleanly under their issuing Bot's **Working** card instead of creating separate top-level cards.
+- **Automatic Cleanup of Stale Delegated Cards on Upgrade**: Upgrading from `v0.2.0` automatically retires previously persisted `bot_item_lead` / `bot_handoff` overlay entries back to their underlying conversation state while strictly preserving direct human reviews, viewed timestamps, `preservedReview` (mixed-interleave protection), human follow-ups in retained chats, pinned `blocked`/`waiting` decision cards, manual reopens, and top-level scheduled briefings.
+- **Accurate Bot Home vs. Managed Project Routing**: Only verified Bot home workspaces are treated as Bot chats when opening cards or attributing Bot handles, preventing managed project workspaces from misrouting to `bot chats open`.
+- **Concurrent Deactivation & Rapid-Reload Hardening**: Concurrent `deactivate()` calls share the same drain promise and consecutive reloads chain onto `priorStop` so in-flight chunked storage writes finish cleanly before a later instance commits state.
 
 ### Install, Update & Boundaries (Orca `>= 1.4.248`)
 
@@ -117,17 +117,17 @@ orca plugin install ahang008/orca-review-board@v0.1.0
 # Install latest release tag
 orca plugin install ahang008/orca-review-board
 
-# Update an existing Git-tag install (same 6 local permissions as v0.1.0)
+# Update an existing Git-tag install (identical 6 local permissions & manifest contributions, no re-approval)
 orca plugin update ahang008.review-board
 
-# Roll back plugin code to v0.1.0 (program rollback only)
-orca plugin install ahang008/orca-review-board@v0.1.0
+# Roll back plugin code to v0.2.0
+orca plugin install ahang008/orca-review-board@v0.2.0
 ```
 
 Approve the listed 6 local permissions with the `--approve` command printed by Orca, then press `Cmd+Option+R` (`Ctrl+Alt+R` on Windows/Linux) or click the status bar badge.
 
 - **Platform Boundary**: Strict local ledger ownership verification currently targets macOS desktop Orca data directories; environments without readable ledgers stay conservative rather than guessing.
-- **Rollback Data Boundary**: `v0.1.0` reads only `review-store-v1` and cannot read `review-store-v1-gzip` written by `v0.2.0`. Downgrading restores plugin code only and does not restore review states recorded under `v0.2.0`.
+- **Rollback Data Boundary**: `v0.2.1` shares `review-store-v1-gzip` with `v0.2.0` (preserving prior delivery approval history). Older `v0.1.0` reads only `review-store-v1` and cannot read `review-store-v1-gzip`; back up your local plugin storage before downgrading to `v0.1.0`.
 
 ## 开发与本地测试
 
