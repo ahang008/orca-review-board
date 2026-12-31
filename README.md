@@ -74,7 +74,7 @@ orca plugin update ahang008.review-board
 
 ### 2. 平台与归属核验边界
 
-插件通过读取 Orca 本地提交账本、编排消息库与事项库来严格核验“哪些对话真正归你本人审查”，从而隔离内部子任务与后台巡检。该本地账本路径核验与原生标签点击焦点切换当前适配 **macOS 桌面版 Orca**，本版暂不含 Windows UIA 焦点切换；在无法读取本地账本的环境或配对远程环境里，插件默认保持保守的 Fail-Closed 策略，不靠猜测放行，避免把后台子任务误推进待审列表。
+插件通过读取 Orca 本地提交账本、编排消息库与事项库来严格核验“哪些对话真正归你本人审查”，从而隔离内部子任务与后台巡检。该本地账本路径核验已适配 **macOS 与 Windows 桌面版 Orca**（Windows 读取 `%APPDATA%\orca` 数据根并通过内置 `node:sqlite` 只读访问）；原生标签点击焦点切换目前仍仅适配 **macOS 桌面版 Orca**，本版暂不含 Windows UIA 焦点切换。在其他环境、无法读取本地账本或配对远程环境里，插件默认保持保守的 Fail-Closed 策略，不靠猜测放行，避免把后台子任务误推进待审列表。
 
 ### 3. 回退程序与数据边界
 
@@ -127,7 +127,7 @@ orca plugin install ahang008/orca-review-board@v0.2.1
 
 **Two-Step Approval Note for `v0.3.0`**: `v0.3.0` adds **zero new capabilities** (exact same 6 local permissions, zero direct network access), but because the manifest adds the `open-board` command and the default-off `showRemoteUnverified` setting, the first `orca plugin update ahang008.review-board` call stops with `approval_required` and leaves your running version untouched; review the printed summary and re-run the printed `--approve <fingerprint>` command to complete the upgrade.
 
-- **Platform Boundary**: Strict local ledger ownership verification and native tab focus currently target macOS desktop Orca (Windows UIA focus is not included in `v0.3.0`). Remote paired sessions and environments without readable ledgers stay fail-closed by default.
+- **Platform Boundary**: Strict local ledger ownership verification supports both macOS and Windows desktop Orca data directories (on Windows, reading from `%APPDATA%\orca` via built-in read-only `node:sqlite`). Native tab focus currently targets macOS desktop Orca only (Windows UIA focus is not included in `v0.3.0`). Remote paired sessions and other environments without readable ledgers stay fail-closed by default.
 - **Rollback Data Boundary**: `v0.3.0` shares `review-store-v1-gzip` with `v0.2.x`. Older `v0.1.0` reads only `review-store-v1` and cannot read `review-store-v1-gzip`; back up your local plugin storage before downgrading to `v0.1.0`.
 
 ## 开发与本地测试
