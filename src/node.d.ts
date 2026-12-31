@@ -74,6 +74,7 @@ declare module 'node:sqlite' {
 
 declare const process: {
   platform: string
+  execPath: string
   env: Record<string, string | undefined>
   resourcesPath?: string
 }
