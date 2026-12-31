@@ -3,6 +3,13 @@ export type RawAgentState = 'working' | 'blocked' | 'waiting' | 'done'
 export type ReviewBucket = 'review' | 'working' | 'done'
 export type WorkspaceScopeSetting = 'all' | 'focused'
 export type TurnReviewOwner = 'human' | 'top_level_briefing' | 'agent' | 'unverified'
+/**
+ * Explicit ownership/source marker for a live session.
+ * - `local`: session runs on this Orca host and uses local ledger fail-closed attribution.
+ * - `remote-unverified`: session comes from a paired remote environment whose local SQLite ledger
+ *   is unreadable on this host; hidden fail-closed by default unless `showRemoteUnverified` is enabled.
+ */
+export type ReviewOwnership = 'local' | 'remote-unverified'
 
 export interface CoordinatorDeliverable {
   deliverableKey: string
@@ -50,6 +57,12 @@ export interface LiveSession {
   agent: string
   rawState: RawAgentState
   worktreeId: string
+  /** Host that runs the session (`local`, `ssh:…`, `runtime:…`); absent when Orca names none. */
+  hostId?: string
+  /** Remote paired environment name (e.g. `studio-mac`) when from another Orca host; absent locally. */
+  host?: string
+  /** Explicit source/ownership marker (`local` vs `remote-unverified`). */
+  ownership?: ReviewOwnership
   workspace: string
   repo: string
   paneKey: string
@@ -76,6 +89,8 @@ export interface LiveSession {
   botName?: string
   /** Activity/tab title reported by Orca worktree ps (may differ from conversationName on Bot home chats). */
   activityTitle?: string
+  /** Real chat title resolved from `orca bot chats` (e.g. side-chat title; `Home` for home chat). */
+  chatTitle?: string
   /** Current delivered input, attributed using local host receipts (explicitly includes `unverified`). */
   turnReviewOwner?: TurnReviewOwner
   /** Immutable ledger delivery item_id of the latest delivered prompt. */
@@ -156,6 +171,12 @@ export interface ReviewCard {
   repo: string
   paneKey: string
   title: string
+  /** Remote paired environment name when hosted on another paired Orca server. */
+  host?: string
+  /** Explicit source/ownership marker; remote cards render a visible "远程未验证" badge. */
+  ownership?: ReviewOwnership
+  /** Real chat title resolved from `orca bot chats` when available. */
+  chatTitle?: string
   replyPreview: string
   /** Version token of the assistant reply currently displayed on this card (checked on `card.complete`). */
   replyVersion?: string
@@ -169,6 +190,8 @@ export interface WorkspaceOption {
   repo: string
   reviewCount: number
   workingCount: number
+  /** Remote paired environment name; absent for local workspaces. */
+  host?: string
 }
 
 export interface BoardSettingsView {
@@ -176,7 +199,18 @@ export interface BoardSettingsView {
   showCompleted: boolean
   showLastReply: boolean
   notifyOnReviewReady: boolean
+  /** Opt-in switch for remote paired-environment sessions (default false, fail-closed). */
+  showRemoteUnverified?: boolean
   hiddenWorkspaces: string[]
+}
+
+export type FocusNoticeTone = 'success' | 'warning' | 'danger' | 'neutral'
+
+/** Outcome of a background remote-focus run, delivered once via `board.changed` or next `board.get`. */
+export interface FocusNotice {
+  at: number
+  tone: FocusNoticeTone
+  text: string
 }
 
 export interface BoardSnapshot {
@@ -191,6 +225,10 @@ export interface BoardSnapshot {
   }
   refreshedAt: number
   error: string | null
+  /** One-shot notice for a completed background remote-focus action. */
+  focusNotice?: FocusNotice
+  /** Count of remote-unverified sessions hidden by default when `showRemoteUnverified` is false. */
+  hiddenRemoteCount?: number
 }
 
 export interface ActionResult {

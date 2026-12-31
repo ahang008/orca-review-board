@@ -7,7 +7,16 @@
 // Only verified `human` / `top_level_briefing` turns, operation-bound Review Board quick replies,
 // version-bound manual reopens, and Rule A `blocked`/`waiting` decisions admit the current conversation.
 // Verified completed handoffs and direct item leads are reconciled independently of that conversation.
-import type { ActiveChild, CoordinatorDeliverable, LiveSession, RawAgentState, ReviewBucket, ReviewCard, WorkspaceOption } from './protocol'
+import type {
+  ActiveChild,
+  CoordinatorDeliverable,
+  LiveSession,
+  RawAgentState,
+  ReviewBucket,
+  ReviewCard,
+  ReviewOwnership,
+  WorkspaceOption
+} from './protocol'
 
 export interface PreservedHumanReview {
   reviewSinceAt: number
@@ -210,6 +219,27 @@ export function isWorkspaceHidden(workspaceName: string, hiddenWorkspaces: reado
   return hiddenWorkspaces.some((w) => w.trim().toLowerCase() === target)
 }
 
+/**
+ * Explicit source/ownership marker. Local sessions use strict local ledger attribution;
+ * remote paired-environment sessions cannot be verified against a remote SQLite ledger
+ * on this machine and are treated fail-closed (`remote-unverified`) by default.
+ */
+export function sessionOwnership(session: Pick<LiveSession, 'ownership' | 'host' | 'id'>): ReviewOwnership {
+  if (session.ownership === 'local' || session.ownership === 'remote-unverified') return session.ownership
+  if (session.host || /^env:[^/]+\//i.test(session.id || '')) return 'remote-unverified'
+  return 'local'
+}
+
+export function isRemoteUnverified(session: Pick<LiveSession, 'ownership' | 'host' | 'id'>): boolean {
+  return sessionOwnership(session) === 'remote-unverified'
+}
+
+function cardDisplayTitle(session: Pick<LiveSession, 'chatTitle' | 'title' | 'workspace'>): string {
+  const chatTitle = (session.chatTitle || '').trim()
+  if (chatTitle && !/^home$/i.test(chatTitle)) return chatTitle
+  return session.title || session.workspace || '未命名对话'
+}
+
 function hasReplyTextChanged(
   session: LiveSession,
   replyHash: string,
@@ -254,6 +284,11 @@ export interface ReconcileOptions {
   seedExistingDoneOnFirstRun: boolean
   /** When false (default), Bot-delegated deliverables (`bot_item_lead` / `bot_handoff`) stay with the issuing Bot. */
   includeBotDelegatedDeliverables?: boolean
+  /**
+   * When false (default, fail-closed), remote paired-environment sessions never create or mutate review records
+   * and are excluded from visible cards while counted in `hiddenRemoteCount`.
+   */
+  showRemoteUnverified?: boolean
 }
 
 export interface ReconcileResult {
@@ -697,11 +732,20 @@ function reconcileConversations(
   const liveIds = new Set<string>()
   const newlyInReview: LiveSession[] = []
   const isFirstRun = !prev.bootstrapped
+  let sawTrackedSession = false
   const runLegacyDelegationMigration = !prev.delegationMigrationV3 && sessions.length > 0
 
   for (const s of sessions) {
     liveIds.add(s.id)
     const old = prev.records[s.id]
+    const remoteUnverified = isRemoteUnverified(s)
+    // Fail-closed for remote paired-environment sessions: without explicit opt-in, an unverifiable
+    // remote session never creates or transitions a review record; any prior record stays frozen.
+    if (remoteUnverified && !options.showRemoteUnverified) {
+      if (old) nextRecords[s.id] = compactStoredRecord({ ...old, lastSeenAt: options.now })
+      continue
+    }
+    sawTrackedSession = true
     const replyHash = hashText(s.lastAssistantMessage)
     const replyVersion = computeReplyVersion(s)
     const activeChildren = s.activeChildCount ?? 0
@@ -764,7 +808,7 @@ function reconcileConversations(
       ...manualReopenMeta
     }
 
-    const admission = classifyAdmission(
+    const rawAdmission = classifyAdmission(
       s,
       old,
       humanPromptAt,
@@ -775,6 +819,12 @@ function reconcileConversations(
       activeQuickReplyPrefix,
       inQuickReplyGrace
     )
+    // Only remote paired sessions under explicit user opt-in bypass local ledger verification;
+    // remote agent-owned workers still stay filtered, and local sessions remain strictly fail-closed.
+    const admission: AdmissionKind =
+      rawAdmission === 'unverified' && remoteUnverified && options.showRemoteUnverified
+        ? 'human_visible'
+        : rawAdmission
 
     let record: StoredSessionRecord
 
@@ -1426,8 +1476,8 @@ function reconcileConversations(
   return {
     store: {
       version: 1,
-      bootstrapped: prev.bootstrapped || sessions.length > 0,
-      delegationMigrationV3: Boolean(prev.delegationMigrationV3 || sessions.length > 0),
+      bootstrapped: prev.bootstrapped || sawTrackedSession,
+      delegationMigrationV3: Boolean(prev.delegationMigrationV3 || sawTrackedSession),
       records: nextRecords
     },
     newlyInReview
@@ -1678,6 +1728,10 @@ export function reconcileSessions(
   const records = { ...prev.records }
   const followups = new Map<string, number>()
   const conversations = sessions.map(s => {
+    if (isRemoteUnverified(s) && !options.showRemoteUnverified) {
+      followups.set(s.id, 0)
+      return s
+    }
     const old = prev.records[s.id]
     const at = Math.max(old?.lastDirectHumanInputAt ?? 0, verifiedDirectHumanAt(s))
     followups.set(s.id, at)
@@ -1691,6 +1745,7 @@ export function reconcileSessions(
   const result = reconcileConversations({ ...prev, records }, conversations, options)
   const alerts = new Map(result.newlyInReview.map(s => [s.id, s]))
   for (const s of sessions) {
+    if (isRemoteUnverified(s) && !options.showRemoteUnverified) continue
     const old = prev.records[s.id]
     const humanFollowupAt = followups.get(s.id)!
     let rec = result.store.records[s.id]
@@ -2081,20 +2136,29 @@ function finiteTime(value: number | null | undefined): number | null {
 export function buildCards(
   store: PersistedReviewStore,
   sessions: readonly LiveSession[],
-  hiddenWorkspaces: readonly string[]
-): { cards: ReviewCard[]; workspaces: WorkspaceOption[]; counts: { review: number; working: number; done: number } } {
+  hiddenWorkspaces: readonly string[],
+  options: { showRemoteUnverified?: boolean } = {}
+): {
+  cards: ReviewCard[]
+  workspaces: WorkspaceOption[]
+  counts: { review: number; working: number; done: number }
+  hiddenRemoteCount: number
+} {
   const cards: ReviewCard[] = []
   const wsMap = new Map<string, WorkspaceOption>()
   const byId = new Map(sessions.map(s => [s.id, s]))
+  const showRemoteUnverified = options.showRemoteUnverified === true
+  let hiddenRemoteCount = 0
   // Each live session gets one navigation target. Prefer the nearest visible
   // working coordinator over its ancestors. Independent cards keep their own actions.
   const owners = new Map<string, LiveSession>()
   for (const parent of sessions) {
+    if (isRemoteUnverified(parent) && !showRemoteUnverified) continue
     const rec = store.records[parent.id]
     if (rec?.suppressed || rec?.bucket !== 'working' || isWorkspaceHidden(parent.workspace, hiddenWorkspaces)) continue
     for (const id of parent.activeChildIds ?? []) {
       const child = byId.get(id)
-      if (!child || child.id === parent.id || isWorkspaceHidden(child.workspace, hiddenWorkspaces)) continue
+      if (!child || (isRemoteUnverified(child) && !showRemoteUnverified) || child.id === parent.id || isWorkspaceHidden(child.workspace, hiddenWorkspaces)) continue
       const own = store.records[id]
       if (own && !own.suppressed && own.bucket !== 'done') continue
       const owner = owners.get(id)
@@ -2105,12 +2169,19 @@ export function buildCards(
 
   for (const s of sessions) {
     if (isWorkspaceHidden(s.workspace, hiddenWorkspaces)) continue
+    const ownership = sessionOwnership(s)
+    if (ownership === 'remote-unverified' && !showRemoteUnverified) {
+      hiddenRemoteCount += 1
+      continue
+    }
     const rec = store.records[s.id]
     // Suppressed sessions (background agent tasks or unverified turns) NEVER appear in review, working, or done.
     if (rec?.suppressed) continue
     const activeChildCount = Number.isFinite(s.activeChildCount) ? s.activeChildCount! : 0
     const needsDecision = s.rawState === 'blocked' || s.rawState === 'waiting'
-    if (!rec && !needsDecision && s.turnReviewOwner !== 'human' && s.turnReviewOwner !== 'top_level_briefing') {
+    const remoteOptInVisible = ownership === 'remote-unverified' && showRemoteUnverified &&
+      !s.isSupervisedWorker && !s.hasLiveParent && !s.isDispatchedWorkerPrompt && !s.isAgentLaunchedDelegation
+    if (!rec && !needsDecision && !remoteOptInVisible && s.turnReviewOwner !== 'human' && s.turnReviewOwner !== 'top_level_briefing') {
       continue
     }
     const bucket: ReviewBucket = rec
@@ -2126,7 +2197,7 @@ export function buildCards(
       ? [...new Set(s.activeChildIds)].flatMap(id => {
           const child = byId.get(id)
           if (!child || owners.get(id) !== s) return []
-          return [{ id, title: child.title || '未命名对话', agent: child.agent, workspace: child.workspace,
+          return [{ id, title: cardDisplayTitle(child), agent: child.agent, workspace: child.workspace,
             state: child.rawState === 'done' ? 'starting' as const : child.rawState }]
         }) : undefined
     const activeChildTitles = activeChildren?.map(child => child.title) ??
@@ -2139,6 +2210,7 @@ export function buildCards(
     const legacyAt = legacyViewTime(rec)
     const viewedAt = !reviewVersion ? null : rec?.viewedVersion === reviewVersion ? finiteTime(rec.viewedAt) :
       legacyAt && (content.useDelivery || content.updatedAt <= legacyAt) ? legacyAt : null
+    const chatTitle = (s.chatTitle || '').trim()
     cards.push({
       viewed: viewedAt != null, viewedAt,
       ...(reviewVersion !== undefined ? { reviewVersion } : {}),
@@ -2161,7 +2233,10 @@ export function buildCards(
       workspace: s.workspace,
       repo: s.repo,
       paneKey: s.paneKey,
-      title: s.title || s.workspace || '未命名对话',
+      title: cardDisplayTitle(s),
+      ...(s.host ? { host: s.host } : {}),
+      ownership,
+      ...(chatTitle ? { chatTitle } : {}),
       replyPreview: content.replyPreview,
       updatedAt: finiteTime(content.updatedAt) ?? 0,
       reviewSinceAt: finiteTime(content.useDelivery ? content.updatedAt : content.usePreserved ? rec?.preservedReview?.reviewSinceAt :
@@ -2169,15 +2244,18 @@ export function buildCards(
       completedAt: finiteTime(rec?.completedAt)
     })
 
-    const ws = wsMap.get(s.workspace) ?? {
+    // Key by host + workspace so same-named workspaces on different hosts never collide.
+    const wsKey = `${s.host ?? 'local'}::${s.workspace}`
+    const ws = wsMap.get(wsKey) ?? {
       name: s.workspace,
       repo: s.repo,
+      ...(s.host ? { host: s.host } : {}),
       reviewCount: 0,
       workingCount: 0
     }
     if (bucket === 'review') ws.reviewCount += 1
     if (bucket === 'working') ws.workingCount += 1
-    wsMap.set(s.workspace, ws)
+    wsMap.set(wsKey, ws)
   }
 
   // Strict transitive total order: bucket -> needsDecision (within review) -> newest time -> stable id.
@@ -2196,11 +2274,13 @@ export function buildCards(
   const workspaces = [...wsMap.values()].sort((a, b) => {
     if (b.reviewCount !== a.reviewCount) return b.reviewCount - a.reviewCount
     if (b.workingCount !== a.workingCount) return b.workingCount - a.workingCount
-    return a.name.localeCompare(b.name, 'zh-Hans-CN')
+    const nameCmp = a.name.localeCompare(b.name, 'zh-Hans-CN')
+    if (nameCmp !== 0) return nameCmp
+    return (a.host ?? '').localeCompare(b.host ?? '')
   })
 
   const counts = { review: 0, working: 0, done: 0 }
   for (const c of cards) counts[c.bucket] += 1
 
-  return { cards, workspaces, counts }
+  return { cards, workspaces, counts, hiddenRemoteCount }
 }

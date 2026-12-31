@@ -17,6 +17,7 @@ function makeSnapshot(overrides: Partial<BoardSnapshot> = {}): BoardSnapshot {
       showCompleted: false,
       showLastReply: true,
       notifyOnReviewReady: false,
+      showRemoteUnverified: false,
       hiddenWorkspaces: []
     },
     counts: { review: 0, working: 0, done: 0 },
@@ -184,6 +185,7 @@ export default defineCheck({
             showCompleted: true,
             showLastReply: true,
             notifyOnReviewReady: false,
+            showRemoteUnverified: false,
             hiddenWorkspaces: []
           },
           cards: [
@@ -208,6 +210,52 @@ export default defineCheck({
             }
           ],
           counts: { review: 0, working: 0, done: 1 }
+        })
+    }
+  },
+  remote_unverified: {
+    requests: {
+      'board.get': () =>
+        makeSnapshot({
+          settings: {
+            workspaceScope: 'all',
+            showCompleted: false,
+            showLastReply: true,
+            notifyOnReviewReady: false,
+            showRemoteUnverified: true,
+            hiddenWorkspaces: []
+          },
+          cards: [
+            {
+              id: 'env:studio-mac/r-1',
+              viewed: false,
+              viewedAt: null,
+              reviewVersion: 'remote-v1',
+              kind: 'chat',
+              agent: 'codex',
+              rawState: 'done',
+              bucket: 'review',
+              needsDecision: false,
+              activeChildCount: 0,
+              waitingForChildren: false,
+              worktreeId: 'folder:bot-demo',
+              workspace: '远端工作区',
+              repo: 'Bots',
+              paneKey: 'p-r1',
+              title: '跨端联调讨论',
+              host: 'studio-mac',
+              ownership: 'remote-unverified',
+              chatTitle: '跨端联调讨论',
+              replyPreview: '远端环境已整理完最新结果，请核对。',
+              updatedAt: now,
+              reviewSinceAt: now,
+              completedAt: null
+            }
+          ],
+          workspaces: [
+            { name: '远端工作区', repo: 'Bots', host: 'studio-mac', reviewCount: 1, workingCount: 0 }
+          ],
+          counts: { review: 1, working: 0, done: 0 }
         })
     }
   }

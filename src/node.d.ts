@@ -28,6 +28,10 @@ declare module 'node:child_process' {
 
 declare module 'node:fs' {
   export function existsSync(path: string): boolean
+  export function mkdtempSync(prefix: string): string
+  export function readFileSync(path: string, encoding: 'utf8'): string
+  export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void
+  export function writeFileSync(path: string, data: string, options?: { mode?: number; encoding?: string }): void
 }
 
 declare module 'node:os' {
@@ -38,8 +42,14 @@ declare module 'node:os' {
 declare module 'node:path' {
   const path: {
     join(...paths: string[]): string
+    resolve(...paths: string[]): string
+    sep: string
   }
   export default path
+}
+
+declare module 'node:url' {
+  export function fileURLToPath(url: string): string
 }
 
 declare const process: {

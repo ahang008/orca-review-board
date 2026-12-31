@@ -366,6 +366,60 @@ describe('review state machine', () => {
     assert.equal(list[1].hasLiveParent, true)
   })
 
+  test('botHomeSessions keeps Bot-managed project worktrees without botName across all link shapes and row orders', () => {
+    const cases: [string, { repo?: string | null; bot?: string | null; botHome?: boolean | null; workspaceKind?: string }, string | undefined][] = [
+      ['Bot home with flag', { repo: 'Bots', bot: '演示助手', botHome: true, workspaceKind: 'folder-workspace' }, '演示助手'],
+      ['Legacy Bot home without flag', { repo: 'Bots', bot: '演示助手' }, '演示助手'],
+      ['Legacy Bot home without bot field', { repo: 'Bots' }, '甲区'],
+      ['Project git worktree managed by a Bot', { repo: '示例项目', bot: '演示助手', botHome: null, workspaceKind: 'git' }, undefined],
+      ['Project folder managed by a Bot', { repo: '示例项目', bot: '演示助手', botHome: null }, undefined],
+      ['Bot flag explicitly false', { repo: 'Bots', bot: '演示助手', botHome: false }, undefined],
+      ['Ordinary worktree', { repo: '示例项目' }, undefined],
+      ['Blank bot in project', { repo: '示例项目', bot: '  ' }, undefined]
+    ]
+    const links: [string, string, { paneKey?: string; orcaSessionId?: string }][] = [
+      ['pane key', 'pane-1', { paneKey: 'pane-1' }],
+      ['session id', '', { orcaSessionId: 'sess-1' }],
+      ['prefixed session id', '', { orcaSessionId: 'orca_session_id:sess-1' }],
+      ['session id with pane absent on row', 'pane-1', { orcaSessionId: 'sess-1' }],
+      ['pane learned from row', '', { orcaSessionId: 'sess-1', paneKey: 'pane-1' }],
+      ['both', 'pane-1', { orcaSessionId: 'sess-1', paneKey: 'pane-1' }]
+    ]
+    for (const [name, worktree, expectedBot] of cases) {
+      for (const [link, paneKey, agent] of links) {
+        const [s] = applyWorktreeHierarchy(
+          [session({ paneKey, repo: '' })],
+          [{ ...worktree, displayName: '甲区', agents: [{ ...agent, state: 'done' }] }],
+          [],
+          1000
+        )
+        assert.equal(s.botName, expectedBot, `${name}, ${link}`)
+      }
+    }
+
+    // Pane key wins over a stale session-id row in either order, and a Bot chat beside its project worker stays separated.
+    const home = {
+      repo: 'Bots', bot: '演示助手', botHome: true, displayName: '演示助手',
+      agents: [{ orcaSessionId: 'chat-1', paneKey: 'pane-chat', state: 'done' }]
+    }
+    const project = {
+      repo: '示例项目', bot: '演示助手', botHome: null, workspaceKind: 'git', displayName: '甲区',
+      agents: [{ orcaSessionId: 'work-1', paneKey: 'pane-work', state: 'done' }]
+    }
+    const rows = [
+      session({ id: 'chat-1', paneKey: 'pane-chat', repo: '' }),
+      session({ id: 'work-1', paneKey: 'pane-work', repo: '示例项目' })
+    ]
+    for (const worktrees of [[home, project], [project, home]]) {
+      const out = applyWorktreeHierarchy(rows, worktrees, [], 1000)
+      assert.deepEqual(out.map((s) => s.botName), ['演示助手', undefined])
+    }
+    const stale = { ...project, agents: [{ orcaSessionId: 'chat-1', state: 'done' }] }
+    for (const worktrees of [[home, stale], [stale, home]]) {
+      assert.equal(applyWorktreeHierarchy([rows[0]], worktrees, [], 1000)[0].botName, '演示助手')
+    }
+  })
+
   test('parseInterAgentPrompt extracts sender session id, bot name, and mail type', () => {
     const statusEnv =
       '──── From: ORCA_SESSION_ID:11111111-1111-4111-8111-111111111111 (orca_session_id:11111111-1111-4111-8111-111111111111) (status) ──── Subject: Re: test'
@@ -4778,5 +4832,130 @@ describe('default fail-closed: Bot delegated deliverables disabled by default', 
     assert.equal(poll2.store.records[briefingOld.id].migratedFromDeliveryOverlay, undefined)
     assert.equal(poll2.store.records[missingBaseHuman.id].migratedFromDeliveryOverlay, undefined)
     assert.equal(poll2.store.records[oldAgent.id].migratedFromDeliveryOverlay, undefined)
+  })
+
+  test('remote paired sessions stay fail-closed when showRemoteUnverified is false and support full lifecycle when opted in', () => {
+    const now = 2_000_000
+    const localDone = session({
+      id: 'local-human',
+      rawState: 'done',
+      turnReviewOwner: 'human',
+      title: '本机任务',
+      lastAssistantMessage: '本机回复',
+      updatedAt: now - 1000
+    })
+    const remoteBlocked: LiveSession = {
+      ...session({
+        id: 'env:studio-mac/r-blocked',
+        rawState: 'blocked',
+        title: '远端阻塞',
+        lastAssistantMessage: '需要确认',
+        updatedAt: now - 500
+      }),
+      turnReviewOwner: undefined,
+      host: 'studio-mac',
+      ownership: 'remote-unverified'
+    }
+    const remoteDone: LiveSession = {
+      ...session({
+        id: 'env:studio-mac/r-done',
+        rawState: 'done',
+        title: '远端助手',
+        chatTitle: '真实支线标题',
+        lastAssistantMessage: '远端结论',
+        updatedAt: now - 500
+      }),
+      turnReviewOwner: undefined,
+      host: 'studio-mac',
+      ownership: 'remote-unverified'
+    }
+    const remoteWorker: LiveSession = {
+      ...session({
+        id: 'env:studio-mac/r-worker',
+        rawState: 'done',
+        title: '远端子工',
+        lastAssistantMessage: '回报完成',
+        updatedAt: now - 500
+      }),
+      turnReviewOwner: undefined,
+      host: 'studio-mac',
+      ownership: 'remote-unverified',
+      isSupervisedWorker: true
+    }
+
+    const list = [localDone, remoteBlocked, remoteDone, remoteWorker]
+    const off = reconcileSessions(emptyStore(), list, {
+      now,
+      seedExistingDoneOnFirstRun: false,
+      showRemoteUnverified: false
+    })
+    assert.equal(off.store.records[remoteBlocked.id], undefined)
+    assert.equal(off.store.records[remoteDone.id], undefined)
+    assert.equal(off.newlyInReview.some((s) => s.host === 'studio-mac'), false)
+    const builtOff = buildCards(off.store, list, [], { showRemoteUnverified: false })
+    assert.deepEqual(builtOff.cards.map((c) => c.id), ['local-human'])
+    assert.equal(builtOff.hiddenRemoteCount, 3)
+
+    const on = reconcileSessions(off.store, list, {
+      now: now + 1000,
+      seedExistingDoneOnFirstRun: false,
+      showRemoteUnverified: true
+    })
+    const builtOn = buildCards(on.store, list, [], { showRemoteUnverified: true })
+    assert.equal(builtOn.hiddenRemoteCount, 0)
+    assert.deepEqual(builtOn.cards.map((c) => c.id), ['env:studio-mac/r-blocked', 'env:studio-mac/r-done', 'local-human'])
+    assert.equal(builtOn.cards.find((c) => c.id === remoteDone.id)?.title, '真实支线标题')
+    assert.equal(builtOn.cards.find((c) => c.id === remoteWorker.id), undefined)
+
+    // Turning off again preserves frozen remote records without throwing or mutating them.
+    const backOff = reconcileSessions(on.store, list, {
+      now: now + 2000,
+      seedExistingDoneOnFirstRun: false,
+      showRemoteUnverified: false
+    })
+    assert.equal(backOff.store.records[remoteDone.id]?.bucket, 'review')
+    assert.equal(backOff.store.records[remoteDone.id]?.lastSeenAt, now + 2000)
+  })
+
+  test('cold-start poll containing only hidden remote sessions does not mark store bootstrapped before local sessions arrive', () => {
+    const now = 900_000
+    const remoteHidden: LiveSession = {
+      ...session({
+        id: 'env:studio-mac/r-only',
+        rawState: 'done',
+        title: '远端历史会话',
+        lastAssistantMessage: '远端历史内容',
+        updatedAt: now - 5_000
+      }),
+      turnReviewOwner: undefined,
+      host: 'studio-mac',
+      ownership: 'remote-unverified'
+    }
+    const localRecent: LiveSession = session({
+      id: 'local-hist',
+      rawState: 'done',
+      title: '本机首次启用历史对话',
+      lastAssistantMessage: '历史回复',
+      updatedAt: now - 30_000
+    })
+
+    // Poll 1: only hidden remote sessions arrive on an empty store -> bootstrapped MUST stay false!
+    const p1 = reconcileSessions(emptyStore(), [remoteHidden], {
+      now,
+      seedExistingDoneOnFirstRun: true,
+      showRemoteUnverified: false
+    })
+    assert.equal(p1.store.bootstrapped, false)
+    assert.equal(Object.keys(p1.store.records).length, 0)
+
+    // Poll 2: local sessions arrive -> still treated as first run so historical done chat is seeded into `done`, not `review`!
+    const p2 = reconcileSessions(p1.store, [localRecent, remoteHidden], {
+      now: now + 1000,
+      seedExistingDoneOnFirstRun: true,
+      showRemoteUnverified: false
+    })
+    assert.equal(p2.store.bootstrapped, true)
+    assert.equal(p2.store.records['local-hist']?.bucket, 'done')
+    assert.equal(p2.newlyInReview.length, 0)
   })
 })

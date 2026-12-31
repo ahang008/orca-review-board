@@ -82,6 +82,15 @@ function agentLabel(agent: string): string {
   return map[agent.toLowerCase()] || agent
 }
 
+/** Unique selector key across hosts: local workspaces keep their bare name, remote ones are prefixed. */
+function workspaceKey(workspace: string, host?: string): string {
+  return host ? `${host}::${workspace}` : workspace
+}
+
+function workspaceLabel(workspace: string, host?: string): string {
+  return host ? `${workspace} · ${host}` : workspace
+}
+
 function syncScopeSetting(snap: BoardSnapshot): void {
   const nextScope = snap.settings.workspaceScope
   const prevScope = read(lastSettingsScope)
@@ -119,6 +128,9 @@ function applySnapshot(snap: BoardSnapshot): void {
   set(board, snap)
   syncScopeSetting(snap)
   reconcileTransientUi(snap)
+  if (snap.focusNotice) {
+    set(notice, { tone: snap.focusNotice.tone, text: snap.focusNotice.text })
+  }
   set(loading, false)
 }
 
@@ -174,11 +186,25 @@ async function handleReopen(id: string): Promise<void> {
 async function handleOpen({ id, reviewVersion }: Pick<ReviewCard, 'id' | 'reviewVersion'>, parentId?: string): Promise<void> {
   setBusy(id, true)
   try {
-    const res = await plugin.request('card.open', parentId ? { id, parentId } : reviewVersion ? { id, reviewVersion } : { id })
+    const res = await plugin.request(
+      'card.open',
+      parentId ? { id, parentId } : reviewVersion ? { id, reviewVersion } : { id },
+      { timeoutMs: 18000 }
+    )
     if (res.snapshot) applySnapshot(res.snapshot)
-    set(notice, res.ok ? null : { tone: 'warning', text: res.message || '未能打开原对话，请重试' })
+    if (res.ok) {
+      set(notice, res.message ? { tone: 'neutral', text: res.message } : null)
+    } else {
+      set(notice, { tone: 'warning', text: res.message || '未能打开原对话，请重试' })
+    }
   } catch (err) {
-    set(notice, { tone: 'danger', text: `打开工作区失败：${(err as Error).message}` })
+    const message = (err as Error).message || '未知错误'
+    set(notice, {
+      tone: /timed?\s*out|超时/i.test(message) ? 'warning' : 'danger',
+      text: /timed?\s*out|超时/i.test(message)
+        ? '打开工作区超时，请稍后重试或手动点击对应标签'
+        : `打开工作区失败：${message}`
+    })
   } finally {
     setBusy(id, false)
   }
@@ -281,19 +307,28 @@ function ReviewCardView({
       <Row justify="between" align="center" gap="xs">
         <Box grow minWidth={0}>
           <Text weight="semibold" truncate>
-            {card.title}
+            {card.host ? `${card.title} · ${card.host}` : card.title}
           </Text>
         </Box>
         <Box shrink={false}>
-          <Badge tone={card.needsDecision ? 'danger' : card.viewed ? 'success' : 'warning'}>
-            {card.needsDecision ? '需你拍板' : card.viewed ? '已看' : '未看'}
-          </Badge>
+          {card.ownership === 'remote-unverified' ? (
+            <Row gap="xs" align="center">
+              <Badge tone="warning">远程未验证</Badge>
+              <Badge tone={card.needsDecision ? 'danger' : card.viewed ? 'success' : 'warning'}>
+                {card.needsDecision ? '需你拍板' : card.viewed ? '已看' : '未看'}
+              </Badge>
+            </Row>
+          ) : (
+            <Badge tone={card.needsDecision ? 'danger' : card.viewed ? 'success' : 'warning'}>
+              {card.needsDecision ? '需你拍板' : card.viewed ? '已看' : '未看'}
+            </Badge>
+          )}
         </Box>
       </Row>
 
       <Row justify="between" align="center" gap="xs" wrap>
         <Text size="xs" muted>
-          {card.workspace} / {agentLabel(card.agent)}
+          {workspaceLabel(card.workspace, card.host)} / {agentLabel(card.agent)}
         </Text>
         {displayTime > 0 ? (
           <Text size="xs" muted>
@@ -434,17 +469,24 @@ function WorkingCardView({ card }: { card: ReviewCard }) {
       <Row justify="between" align="center" gap="xs">
         <Box grow minWidth={0}>
           <Text weight="semibold" truncate>
-            {card.title}
+            {card.host ? `${card.title} · ${card.host}` : card.title}
           </Text>
         </Box>
         <Box shrink={false}>
-          <Badge tone={badgeTone}>{badgeLabel}</Badge>
+          {card.ownership === 'remote-unverified' ? (
+            <Row gap="xs" align="center">
+              <Badge tone="warning">远程未验证</Badge>
+              <Badge tone={badgeTone}>{badgeLabel}</Badge>
+            </Row>
+          ) : (
+            <Badge tone={badgeTone}>{badgeLabel}</Badge>
+          )}
         </Box>
       </Row>
 
       <Row justify="between" align="center" gap="xs" wrap>
         <Text size="xs" muted>
-          {card.workspace} / {agentLabel(card.agent)}
+          {workspaceLabel(card.workspace, card.host)} / {agentLabel(card.agent)}
           {reviewerTag ? ` · ${reviewerTag}` : ''}
         </Text>
         {card.updatedAt > 0 ? (
@@ -575,6 +617,7 @@ export default function Panel() {
       showCompleted: false,
       showLastReply: true,
       notifyOnReviewReady: false,
+      showRemoteUnverified: false,
       hiddenWorkspaces: []
     },
     counts: { review: 0, working: 0, done: 0 },
@@ -593,7 +636,7 @@ export default function Panel() {
       if (w.reviewCount > 0) stats.push(`待审 ${w.reviewCount}`)
       if (w.workingCount > 0) stats.push(`运行 ${w.workingCount}`)
       const suffix = stats.length > 0 ? `（${stats.join(' / ')}）` : ''
-      return { value: w.name, label: `${w.name}${suffix}` }
+      return { value: workspaceKey(w.name, w.host), label: `${workspaceLabel(w.name, w.host)}${suffix}` }
     })
   ]
 
@@ -605,9 +648,17 @@ export default function Panel() {
       : validFilter === ALL_WORKSPACES
         ? null
         : validFilter
+  const effectiveWorkspaceOption = effectiveWorkspace
+    ? data.workspaces.find((w) => workspaceKey(w.name, w.host) === effectiveWorkspace)
+    : undefined
+  const effectiveWorkspaceLabel = effectiveWorkspace
+    ? effectiveWorkspaceOption
+      ? workspaceLabel(effectiveWorkspaceOption.name, effectiveWorkspaceOption.host)
+      : effectiveWorkspace
+    : null
 
   const visibleCards = effectiveWorkspace
-    ? data.cards.filter((c) => c.workspace === effectiveWorkspace)
+    ? data.cards.filter((c) => workspaceKey(c.workspace, c.host) === effectiveWorkspace)
     : data.cards
 
   const reviewCards = visibleCards.filter((c) => c.bucket === 'review')
@@ -671,6 +722,14 @@ export default function Panel() {
         </Callout>
       ) : null}
 
+      {data.hiddenRemoteCount && data.hiddenRemoteCount > 0 ? (
+        <Callout tone="neutral" icon="info">
+          <Text size="xs">
+            {`另有 ${data.hiddenRemoteCount} 条远程会话因来源无法在本地核验而默认隐藏；可在插件设置中开启「显示远程未验证会话」。`}
+          </Text>
+        </Callout>
+      ) : null}
+
       {msg ? (
         <Callout tone={msg.tone} icon={msg.tone === 'danger' ? 'error' : msg.tone === 'success' ? 'check' : 'info'}>
           <Row justify="between" align="center" gap="xs">
@@ -692,7 +751,7 @@ export default function Panel() {
           {reviewCards.length === 0 ? (
             <EmptyState
               icon="check"
-              title={effectiveWorkspace ? `「${effectiveWorkspace}」暂无待审查` : '暂无待审查对话'}
+              title={effectiveWorkspaceLabel ? `「${effectiveWorkspaceLabel}」暂无待审查` : '暂无待审查对话'}
               description={
                 effectiveWorkspace && data.counts.review > 0
                   ? `其他工作区还有 ${data.counts.review} 条待审查对话。`
@@ -725,7 +784,7 @@ export default function Panel() {
           {workingCards.length === 0 ? (
             <EmptyState
               icon="activity"
-              title={effectiveWorkspace ? `「${effectiveWorkspace}」暂无进行中对话` : '当前没有正在运行的对话'}
+              title={effectiveWorkspaceLabel ? `「${effectiveWorkspaceLabel}」暂无进行中对话` : '当前没有正在运行的对话'}
               description={
                 effectiveWorkspace && data.counts.working > 0
                   ? `其他工作区还有 ${data.counts.working} 条正在运行的对话。`
@@ -764,10 +823,10 @@ export default function Panel() {
                     <Row key={card.id} justify="between" align="center" gap="xs">
                       <Stack gap="none">
                         <Text size="xs" truncate>
-                          {card.title}
+                          {card.host ? `${card.title} · ${card.host}` : card.title}
                         </Text>
                         <Text size="xs" muted>
-                          {card.workspace} / {agentLabel(card.agent)}
+                          {workspaceLabel(card.workspace, card.host)} / {agentLabel(card.agent)}
                         </Text>
                       </Stack>
                       <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => handleReopen(card.id)}>

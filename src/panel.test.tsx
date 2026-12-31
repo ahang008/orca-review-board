@@ -79,6 +79,7 @@ function sampleSnapshot(showCompleted = false): BoardSnapshot {
       showCompleted,
       showLastReply: true,
       notifyOnReviewReady: false,
+      showRemoteUnverified: false,
       hiddenWorkspaces: []
     },
     counts: { review: 1, working: 1, done: 1 },
@@ -425,6 +426,54 @@ test('working view renders every worker, including duplicate titles, and each bu
   assert.equal(panel.findAll({ role: 'button', text: '去查看' }).length, 6)
   for (let i = 0; i < 6; i++) await panel.press(panel.findAll({ role: 'button', text: '去查看' })[i])
   assert.deepEqual(opens, [...parent.activeChildren.map(c => ({ id: c.id, parentId: parent.id })), { id: parent.id }])
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+test('remote paired sessions: shows hiddenRemoteCount hint when off, renders remote badge/host filter and focusNotice when opted in', async () => {
+  const hiddenSnap: BoardSnapshot = {
+    ...sampleSnapshot(false),
+    hiddenRemoteCount: 2
+  }
+  const host = mockHost({
+    requests: {
+      'board.get': () => hiddenSnap
+    }
+  })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: /另有 2 条远程会话因来源无法在本地核验而默认隐藏/ }))
+  assert.equal(panel.find({ text: /^远程未验证$/ }), null)
+
+  // Opted in: same-named workspace on local vs remote host stays separated in selector, and focusNotice displays cleanly.
+  const remoteSnap: BoardSnapshot = {
+    ...sampleSnapshot(false),
+    settings: { ...sampleSnapshot(false).settings, showRemoteUnverified: true },
+    cards: [
+      sampleSnapshot(false).cards[0],
+      {
+        ...sampleSnapshot(false).cards[0],
+        id: 'env:studio-mac/r-1',
+        host: 'studio-mac',
+        ownership: 'remote-unverified',
+        workspace: '前端改版',
+        title: '跨端接口联调'
+      }
+    ],
+    workspaces: [
+      { name: '前端改版', repo: 'web-client', reviewCount: 1, workingCount: 0 },
+      { name: '前端改版', repo: 'web-client', host: 'studio-mac', reviewCount: 1, workingCount: 0 }
+    ],
+    counts: { review: 2, working: 0, done: 0 },
+    focusNotice: { at: 1796400300000, tone: 'success', text: '已在本机 Orca 切到 studio-mac 的会话「跨端接口联调」' }
+  }
+  await panel.post('board.changed', remoteSnap)
+  assert.ok(panel.find({ text: /^远程未验证$/ }))
+  assert.ok(panel.find({ text: /跨端接口联调 · studio-mac/ }))
+  assert.ok(panel.find({ text: /已在本机 Orca 切到 studio-mac/ }))
+
+  await panel.select({ label: '筛选工作区' }, 'studio-mac::前端改版')
+  assert.ok(panel.find({ text: /跨端接口联调 · studio-mac/ }))
+  assert.equal(panel.find({ text: /首页导航改版/ }), null)
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
 })

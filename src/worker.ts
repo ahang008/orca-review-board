@@ -9,13 +9,24 @@ import type {
   ActionResult,
   BoardSettingsView,
   BoardSnapshot,
+  FocusNotice,
   LiveSession,
   WorkspaceScopeSetting
 } from './protocol'
-import { createOrcaCliAdapter, type OrcaCliAdapter } from './orcaCli'
+import {
+  botChatLabel,
+  createOrcaCliAdapter,
+  parseScopedSessionId,
+  sessionDisplayTitle,
+  type OrcaCliAdapter,
+  type OrcaCliAdapterOptions,
+  type OrcaCliHostBridge
+} from './orcaCli'
 import { createReviewStore } from './reviewStore'
+import { findSessionWorkspaces, workspaceMatchesId } from './workspaceMatch'
 import {
   buildCards,
+  isRemoteUnverified,
   markCardViewed,
   reviewContent,
   isWorkspaceHidden,
@@ -29,14 +40,64 @@ import {
 
 const POLL_INTERVAL_MS = 15_000
 const DEBOUNCE_MS = 400
+/** The panel the status bar item opens; matches `contributes.panels[0].id`. */
+const PANEL_ID = 'review-board'
+/** Hard ceiling for one foreground local `card.open` action so slow UI snapshots never wedge the panel. */
+export const CARD_OPEN_TIMEOUT_MS = 16_000
+/** Hard ceiling for one background remote-focus run. */
+export const BACKGROUND_FOCUS_TIMEOUT_MS = 45_000
+
+let cardOpenTimeoutOverride: number | null = null
+let backgroundFocusTimeoutOverride: number | null = null
+let waitActiveBackgroundFocus: (() => Promise<void>) | null = null
+
+export function __setCardOpenTimeoutForTests(ms: number | null): void {
+  cardOpenTimeoutOverride = ms
+}
+
+export function __setBackgroundFocusTimeoutForTests(ms: number | null): void {
+  backgroundFocusTimeoutOverride = ms
+}
+
+export function __waitForBackgroundFocusForTests(): Promise<void> {
+  return waitActiveBackgroundFocus ? waitActiveBackgroundFocus() : Promise.resolve()
+}
+
+function cardOpenTimeoutMs(): number {
+  return Math.max(10, cardOpenTimeoutOverride ?? CARD_OPEN_TIMEOUT_MS)
+}
+
+function backgroundFocusTimeoutMs(): number {
+  return Math.max(10, backgroundFocusTimeoutOverride ?? BACKGROUND_FOCUS_TIMEOUT_MS)
+}
+
+async function withDeadline<T>(fn: () => Promise<T>, ms: number, fallback: () => T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    return await Promise.race([
+      fn(),
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback()), Math.max(1, ms))
+      })
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
 
 let injectedAdapter: OrcaCliAdapter | null = null
+let injectedAdapterOptions: Partial<OrcaCliAdapterOptions> | null = null
 let activeStop: (() => Promise<void>) | null = null
 let activeStopPromise: Promise<void> | null = null
 
 /** Test/check hook: inject a mock Orca CLI adapter so tests and `plugin check` never spawn real CLI processes. */
 export function __setCliAdapterForTests(adapter: OrcaCliAdapter | null): void {
   injectedAdapter = adapter
+}
+
+/** Test hook: exercise the real `createOrcaCliAdapter` wired to `worker.ts` using custom options (e.g. fake `runJson`). */
+export function __setCliAdapterOptionsForTests(options: Partial<OrcaCliAdapterOptions> | null): void {
+  injectedAdapterOptions = options
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -46,8 +107,32 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   let disposed = false
   const inFlightWrites = new Set<Promise<unknown>>()
-  const cli = injectedAdapter ?? createOrcaCliAdapter()
-  const isTestAdapter = injectedAdapter !== null
+  const isTestAdapter = injectedAdapter !== null || injectedAdapterOptions !== null
+  let remotePushTimer: ReturnType<typeof setTimeout> | null = null
+  const hostBridge: OrcaCliHostBridge = {
+    async listWorkspaces() {
+      const listed = await orca.host.call('workspace.list')
+      return { workspaces: listed?.workspaces ?? [], truncated: Boolean(listed?.truncated) }
+    },
+    async openWorkspace(workspaceId: string) {
+      return orca.host.call('workspace.open', { workspaceId })
+    },
+    async readWorkspaceContext() {
+      return orca.host.call('workspace.readContext')
+    }
+  }
+  const cli =
+    injectedAdapter ??
+    createOrcaCliAdapter({
+      ...injectedAdapterOptions,
+      log: (message) => {
+        if (!disposed) orca.log(message)
+      },
+      host: hostBridge,
+      onRemoteUpdated: () => {
+        if (!disposed) scheduleRemotePush()
+      }
+    })
   const { loadStore, saveStore } = createReviewStore({
     get: (key) => (disposed ? Promise.reject(new Error('审查看板已停用')) : orca.storage.get(key)),
     set: (key, value) => {
@@ -65,6 +150,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   let lastError: string | null = null
   let refreshedAt = 0
   let lastIncludeDelegated: boolean | null = null
+  let lastShowRemoteUnverified: boolean | null = null
+  let pendingFocusNotice: FocusNotice | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let unverifiedRetryTimer: ReturnType<typeof setTimeout> | null = null
   let lastUnverifiedKey = ''
@@ -112,7 +199,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function readSettings(): Promise<
-    BoardSettingsView & { seedExistingDoneOnFirstRun: boolean; includeBotDelegatedDeliverables: boolean }
+    BoardSettingsView & {
+      seedExistingDoneOnFirstRun: boolean
+      includeBotDelegatedDeliverables: boolean
+      showRemoteUnverified: boolean
+    }
   > {
     try {
       const all = await orca.settings.get()
@@ -122,6 +213,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         showCompleted: all.showCompleted === true,
         showLastReply: all.showLastReply !== false,
         notifyOnReviewReady: all.notifyOnReviewReady === true,
+        showRemoteUnverified: all.showRemoteUnverified === true,
         seedExistingDoneOnFirstRun: all.seedExistingDoneOnFirstRun !== false,
         includeBotDelegatedDeliverables: all.includeBotDelegatedDeliverables === true,
         hiddenWorkspaces: parseHiddenWorkspaces(all.hiddenWorkspaces)
@@ -132,6 +224,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         showCompleted: false,
         showLastReply: true,
         notifyOnReviewReady: false,
+        showRemoteUnverified: false,
         seedExistingDoneOnFirstRun: true,
         includeBotDelegatedDeliverables: false,
         hiddenWorkspaces: []
@@ -164,6 +257,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         showCompleted: false,
         showLastReply: true,
         notifyOnReviewReady: false,
+        showRemoteUnverified: false,
         hiddenWorkspaces: []
       },
       counts: { review: 0, working: 0, done: 0 },
@@ -209,9 +303,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  async function buildSnapshot(store: PersistedReviewStore): Promise<BoardSnapshot> {
+  async function buildSnapshot(store: PersistedReviewStore, focusNotice?: FocusNotice): Promise<BoardSnapshot> {
     const fullSettings = await readSettings()
-    const { cards, workspaces, counts } = buildCards(store, liveSessions, fullSettings.hiddenWorkspaces)
+    const { cards, workspaces, counts, hiddenRemoteCount } = buildCards(
+      store,
+      liveSessions,
+      fullSettings.hiddenWorkspaces,
+      { showRemoteUnverified: fullSettings.showRemoteUnverified }
+    )
     return {
       cards,
       workspaces,
@@ -221,11 +320,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         showCompleted: fullSettings.showCompleted,
         showLastReply: fullSettings.showLastReply,
         notifyOnReviewReady: fullSettings.notifyOnReviewReady,
+        showRemoteUnverified: fullSettings.showRemoteUnverified,
         hiddenWorkspaces: fullSettings.hiddenWorkspaces
       },
       counts,
       refreshedAt,
-      error: lastError
+      error: lastError,
+      ...(hiddenRemoteCount > 0 ? { hiddenRemoteCount } : {}),
+      ...(focusNotice ? { focusNotice } : {})
     }
   }
 
@@ -233,7 +335,39 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (disposed) return
     // Orca drops posts over 256 KiB. A request can return up to 1 MiB without another CLI poll.
     const size = Buffer.byteLength(JSON.stringify(snapshot))
-    orca.panels.post('board.changed', size > 256 * 1024 ? null : snapshot)
+    if (size > 256 * 1024) {
+      if (snapshot.focusNotice) pendingFocusNotice = snapshot.focusNotice
+      orca.panels.post('board.changed', null)
+      return
+    }
+    orca.panels.post('board.changed', snapshot)
+  }
+
+  function notifyNewlyInReview(
+    fullSettings: { notifyOnReviewReady: boolean; hiddenWorkspaces: readonly string[] },
+    newlyInReview: readonly LiveSession[]
+  ): void {
+    if (disposed || !fullSettings.notifyOnReviewReady || newlyInReview.length === 0) return
+    const visibleNew = newlyInReview.filter((s) => !isWorkspaceHidden(s.workspace, fullSettings.hiddenWorkspaces))
+    if (visibleNew.length === 1) {
+      const one = visibleNew[0]
+      void orca.host
+        .call('notifications.show', {
+          title: `待你审查：${sessionDisplayTitle(one)}`,
+          body: `工作区「${one.workspace}」已回复，等待你确认。`
+        })
+        .catch(() => undefined)
+    } else if (visibleNew.length > 1) {
+      void orca.host
+        .call('notifications.show', {
+          title: `有 ${visibleNew.length} 条新回复待你审查`,
+          body: visibleNew
+            .slice(0, 3)
+            .map((s) => sessionDisplayTitle(s))
+            .join('、')
+        })
+        .catch(() => undefined)
+    }
   }
 
   async function publish(store: PersistedReviewStore): Promise<BoardSnapshot> {
@@ -287,7 +421,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { store: nextStore, newlyInReview } = reconcileSessions(prevStore, sessions, {
       now,
       seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun,
-      includeBotDelegatedDeliverables: fullSettings.includeBotDelegatedDeliverables
+      includeBotDelegatedDeliverables: fullSettings.includeBotDelegatedDeliverables,
+      showRemoteUnverified: fullSettings.showRemoteUnverified
     })
     if (disposed) return disposedSnapshot()
     // Publish the new session list and timestamp only after its review decisions are durable.
@@ -302,6 +437,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     liveSessions = sessions
     refreshedAt = now
     lastIncludeDelegated = fullSettings.includeBotDelegatedDeliverables
+    lastShowRemoteUnverified = fullSettings.showRemoteUnverified
     lastError = null
 
     const unverifiedChats = sessions.filter(
@@ -329,28 +465,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    if (!disposed && fullSettings.notifyOnReviewReady && newlyInReview.length > 0) {
-      const visibleNew = newlyInReview.filter((s) => !isWorkspaceHidden(s.workspace, fullSettings.hiddenWorkspaces))
-      if (visibleNew.length === 1) {
-        const one = visibleNew[0]
-        void orca.host
-          .call('notifications.show', {
-            title: `待你审查：${one.title}`,
-            body: `工作区「${one.workspace}」已回复，等待你确认。`
-          })
-          .catch(() => undefined)
-      } else if (visibleNew.length > 1) {
-        void orca.host
-          .call('notifications.show', {
-            title: `有 ${visibleNew.length} 条新回复待你审查`,
-            body: visibleNew
-              .slice(0, 3)
-              .map((s) => s.title)
-              .join('、')
-          })
-          .catch(() => undefined)
-      }
-    }
+    notifyNewlyInReview(fullSettings, newlyInReview)
 
     if (disposed) return disposedSnapshot()
     const snapshot = await buildSnapshot(nextStore)
@@ -382,6 +497,66 @@ export default function activate(orca: OrcaWorkerApi): void {
       .catch(backgroundFailed)
   }
 
+  function cachedRemoteSessionsFromAdapter(): LiveSession[] | null {
+    const cache = cli.getCachedSessions?.()
+    if (!cache) return null
+    const out: LiveSession[] = []
+    const seen = new Set<string>()
+    for (const name of cache.remoteEnvNames) {
+      const snap = cache.remotes[name]
+      if (!snap) continue
+      for (const s of snap.sessions) {
+        if (seen.has(s.id)) continue
+        seen.add(s.id)
+        out.push(s)
+      }
+    }
+    for (const [name, snap] of Object.entries(cache.remotes)) {
+      if (cache.remoteEnvNames.includes(name)) continue
+      for (const s of snap.sessions) {
+        if (seen.has(s.id)) continue
+        seen.add(s.id)
+        out.push(s)
+      }
+    }
+    return out
+  }
+
+  function scheduleRemotePush(): void {
+    if (disposed) return
+    if (remotePushTimer) clearTimeout(remotePushTimer)
+    remotePushTimer = setTimeout(() => {
+      remotePushTimer = null
+      if (disposed) return
+      void serial(async () => {
+        if (disposed) return
+        const remotes = cachedRemoteSessionsFromAdapter()
+        if (!remotes) return
+        const fullSettings = await readSettings()
+        if (disposed) return
+        // Preserve current local liveSessions (including any optimistic quick-reply updates).
+        const merged = [...liveSessions.filter((s) => !isRemoteUnverified(s)), ...remotes]
+        const prevStore = applyPendingQuickReplies(await loadStore())
+        if (disposed) return
+        const now = Date.now()
+        const { store: nextStore, newlyInReview } = reconcileSessions(prevStore, merged, {
+          now,
+          seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun,
+          includeBotDelegatedDeliverables: fullSettings.includeBotDelegatedDeliverables,
+          showRemoteUnverified: fullSettings.showRemoteUnverified
+        })
+        if (disposed) return
+        await saveStore(nextStore)
+        if (disposed) return
+        liveSessions = merged
+        refreshedAt = now
+        lastShowRemoteUnverified = fullSettings.showRemoteUnverified
+        notifyNewlyInReview(fullSettings, newlyInReview)
+        await publish(nextStore)
+      }).catch(backgroundFailed)
+    }, 150)
+  }
+
   function scheduleRefresh(): void {
     if (disposed) return
     if (debounceTimer) clearTimeout(debounceTimer)
@@ -402,7 +577,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       focusedWorkspace = nextFocus
       const store = await loadStore()
       if (disposed) return disposedSnapshot()
-      const snapshot = await buildSnapshot(store)
+      const carriedNotice = pendingFocusNotice ?? undefined
+      pendingFocusNotice = null
+      const snapshot = await buildSnapshot(store, carriedNotice)
       if (disposed) return snapshot
       await updateStatusBar(snapshot.counts)
       return snapshot
@@ -416,6 +593,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (disposed) return { ok: false, message: '审查看板已停用' }
       const session = liveSessions.find((s) => s.id === id)
       if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+      const fullSettings = await readSettings()
+      if (disposed) return { ok: false, message: '审查看板已停用' }
+      if (isRemoteUnverified(session) && !fullSettings.showRemoteUnverified) {
+        return { ok: false, message: '远程未验证会话当前处于隐藏状态' }
+      }
       const currentStore = applyPendingQuickReplies(await loadStore())
       if (disposed) return { ok: false, message: '审查看板已停用' }
       const rec = currentStore.records[id]
@@ -465,6 +647,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (disposed) return { ok: false, message: '审查看板已停用' }
       const session = liveSessions.find((s) => s.id === id)
       if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+      const fullSettings = await readSettings()
+      if (disposed) return { ok: false, message: '审查看板已停用' }
+      if (isRemoteUnverified(session) && !fullSettings.showRemoteUnverified) {
+        return { ok: false, message: '远程未验证会话当前处于隐藏状态' }
+      }
       const currentStore = applyPendingQuickReplies(await loadStore())
       if (disposed) return { ok: false, message: '审查看板已停用' }
       const rec = currentStore.records[id]
@@ -495,44 +682,132 @@ export default function activate(orca: OrcaWorkerApi): void {
     return run
   }
 
-  async function openExactSession(session: LiveSession, childLink = false): Promise<ActionResult> {
+  // Shared monotonic navigation token: every new card.open (local or remote), timeout, or deactivate
+  // invalidates prior in-flight navigation/focus runs so stale attempts can never hijack the window.
+  let navSeq = 0
+  let activeFocusPromise: Promise<void> = Promise.resolve()
+
+  function startBackgroundFocus(session: LiveSession, runSeq = ++navSeq): void {
+    let timedOut = false
+    const isCancelled = () => disposed || timedOut || runSeq !== navSeq
+    const env = session.host ?? parseScopedSessionId(session.id).environment ?? ''
+    const title = sessionDisplayTitle(session)
+    const peersSnapshot = [...liveSessions]
+    const run = (async () => {
+      let notice: FocusNotice
+      try {
+        const res = await withDeadline(
+          () => cli.focusSession(session, { isCancelled, peerSessions: peersSnapshot }),
+          backgroundFocusTimeoutMs(),
+          () => {
+            timedOut = true
+            return {
+              ok: true,
+              message: `已打开 ${env} 的工作区「${session.workspace}」，但切换会话标签超时，请手动点击「${title}」标签`
+            }
+          }
+        )
+        if (disposed || runSeq !== navSeq) return
+        if (res.ok) {
+          const text = res.message || `已切到 ${env} 的会话「${title}」`
+          notice = { at: Date.now(), tone: /超时|手动点击/.test(text) ? 'warning' : 'success', text }
+        } else {
+          const text = res.message || `切换 ${env} 的会话失败`
+          notice = { at: Date.now(), tone: 'warning', text }
+        }
+      } catch (err) {
+        if (disposed || runSeq !== navSeq) return
+        const text = `切换 ${env} 的会话失败：${err instanceof Error ? err.message : '未知错误'}`
+        notice = { at: Date.now(), tone: 'warning', text }
+      }
+      if (disposed || runSeq !== navSeq) return
+      try {
+        const store = await loadStore()
+        if (disposed || runSeq !== navSeq) return
+        const snapshot = await buildSnapshot(store, notice)
+        if (disposed || runSeq !== navSeq) return
+        postSnapshot(snapshot)
+      } catch (err) {
+        if (!disposed) orca.log(`remote focus notice post failed: ${err instanceof Error ? err.message : '未知错误'}`)
+      }
+    })()
+    activeFocusPromise = run
+    waitActiveBackgroundFocus = () => activeFocusPromise
+  }
+
+  async function openExactSession(
+    session: LiveSession,
+    childLink = false,
+    isCancelled: () => boolean = () => disposed
+  ): Promise<ActionResult> {
+    if (isCancelled()) return { ok: false, message: '已取消打开对话' }
     if (session.botName) {
       const res = await cli.focusBotChat(session.botName, session.id)
-      return res.ok ? { ok: true } : { ok: false, message: res.error || '未能打开原助手对话' }
+      if (isCancelled()) return { ok: false, message: '已取消打开对话' }
+      return res.ok && res.focused !== false
+        ? { ok: true }
+        : { ok: false, message: res.error || '未能打开原助手对话' }
     }
+    const idKind = (id: string) =>
+      /^(identity|folder|worktree):/.exec(id.trim())?.[1] ?? (id.includes('::') ? 'path' : id ? 'other' : 'none')
     const listed = await orca.host.call('workspace.list')
-    const normalizeId = (id: string) => id.trim().replace(/^(?:folder|worktree):/, '')
-    const matches = listed.workspaces.filter(w => session.worktreeId
-      ? normalizeId(w.id) === normalizeId(session.worktreeId)
-      : !listed.truncated && Boolean(session.repo && session.workspace) &&
-        w.name === session.workspace && w.project === session.repo)
-    if (matches.length !== 1) return { ok: false, message: '无法唯一确认原工作区，请刷新看板' }
+    if (isCancelled()) return { ok: false, message: '已取消打开对话' }
+    const matches = findSessionWorkspaces(listed.workspaces, listed.truncated, session)
     const target = matches[0]
-    const matchesId = (id?: string) => Boolean(id && normalizeId(id) === normalizeId(target.id))
+    const differentHost = (hostId?: string) => Boolean(target?.hostId && hostId && target.hostId !== hostId)
+    const refusal = matches.length !== 1 ? '命中数不为 1'
+      : differentHost(session.hostId) ? '主机不符'
+      // `workspace.open` takes only an id, so duplicate raw ids in workspace.list are always ambiguous.
+      : listed.workspaces.filter((w) => w.id === target.id).length > 1 ? '列表 id 重复'
+      : ''
+    if (refusal) {
+      // Counts and id kinds only: ids can contain paths.
+      const rowKinds = [...new Set(listed.workspaces.map((w) => idKind(w.id)))].join(',')
+      orca.log(
+        `工作区匹配失败（${refusal}）：命中 ${matches.length}/${listed.workspaces.length}，截断 ${listed.truncated}，会话 id ${idKind(session.worktreeId)}，列表 id ${rowKinds}`
+      )
+      return { ok: false, message: '无法唯一确认原工作区，请刷新看板' }
+    }
     const uniqueName = !listed.truncated && listed.workspaces.filter(w => w.name === target.name).length === 1
     let lastId = '', lastName = ''
     const verifyWorkspace = async () => {
+      if (isCancelled()) return false
       const ctx = await orca.host.call('workspace.readContext')
+      if (isCancelled()) return false
       lastId = ctx?.workspaceId?.trim() ?? ''
       lastName = ctx?.displayName ?? ''
       if (ctx) focusedWorkspace = ctx.displayName || null
-      if (lastId) return matchesId(lastId)
+      if (lastId) {
+        if (lastId === target.id.trim()) return true
+        // A path id shared by two hosts does not prove which one is focused.
+        const focused = findSessionWorkspaces(listed.workspaces, listed.truncated, { worktreeId: lastId })
+        return focused.length === 1 && focused[0] === target
+      }
       return Boolean(ctx && uniqueName && lastName === target.name &&
         (!target.branch || !ctx.branch || ctx.branch === target.branch))
     }
+    if (isCancelled()) return { ok: false, message: '已取消打开对话' }
     const opened = await orca.host.call('workspace.open', { workspaceId: target.id })
+    if (isCancelled()) return { ok: false, message: '已取消打开对话' }
     let verified = false
     // The host acknowledges an open before the renderer commits its new focused context.
-    for (let attempt = 0; opened?.opened && attempt <= 8 && !disposed; attempt++) {
+    for (let attempt = 0; opened?.opened && attempt <= 8 && !isCancelled(); attempt++) {
       if (attempt) await new Promise(resolve => setTimeout(resolve, isTestAdapter ? 1 : 100))
+      if (isCancelled()) return { ok: false, message: '已取消打开对话' }
       if (await verifyWorkspace()) { verified = true; break }
     }
+    if (isCancelled()) return { ok: false, message: '已取消打开对话' }
     if (!verified) {
-      orca.log(`工作区切换未确认 ${JSON.stringify([target.id, lastId, lastName])}`)
+      // Kinds and match boolean only: never log workspace ids, paths, or display names.
+      orca.log(
+        `工作区切换未确认：目标 id ${idKind(target.id)}，当前 id ${lastId ? idKind(lastId) : 'none'}，名称一致 ${lastName === target.name}`
+      )
       return { ok: false, message: '未能确认已进入原工作区，请重试' }
     }
     if (session.kind === 'terminal') {
-      const result = await cli.focusSession(session)
+      if (isCancelled()) return { ok: false, message: '已取消打开对话' }
+      const result = await cli.focusSession(session, { isCancelled })
+      if (isCancelled()) return { ok: false, message: '已取消打开对话' }
       return { ok: result.ok, ...(typeof result.message === 'string' ? { message: result.message } : {}) }
     }
 
@@ -540,14 +815,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     const otherWorkspaceTitles: string[] = []
     for (const other of liveSessions) {
       if (other.id === session.id || other.kind !== 'chat') continue
-      const same = matchesId(other.worktreeId) || (!other.worktreeId && other.workspace === session.workspace)
+      const same = (workspaceMatchesId(target, other.worktreeId) && !differentHost(other.hostId)) ||
+        (!other.worktreeId && other.workspace === session.workspace)
       const list = same ? otherTitles : otherWorkspaceTitles
+      const otherChatLabel = botChatLabel(other.chatTitle)
+      if (otherChatLabel) list.push(otherChatLabel)
       list.push(other.title.trim())
       if (other.activityTitle) list.push(other.activityTitle.trim())
     }
-    const candidates = new Set([session.title.trim(), session.activityTitle?.trim()])
+    const candidates = new Set([botChatLabel(session.chatTitle), session.title.trim(), session.activityTitle?.trim()])
     let first = true
     for (const title of candidates) {
+      if (isCancelled()) return { ok: false, message: '已取消打开对话' }
       if (!title) continue
       let uniquePreview: string | undefined
       if (otherTitles.includes(title)) {
@@ -555,26 +834,59 @@ export default function activate(orca: OrcaWorkerApi): void {
         const excerpt = (s: LiveSession) => s.lastAssistantMessage.trim().replace(/\s+/g, ' ').slice(0, 32)
         const preview = excerpt(session)
         const peers = liveSessions.filter(s => s.id !== session.id &&
-          (s.title.trim() === title || s.activityTitle?.trim() === title))
+          (botChatLabel(s.chatTitle) === title || s.title.trim() === title || s.activityTitle?.trim() === title))
         if (preview.length < 12 || peers.some(s => preview.startsWith(excerpt(s)) || excerpt(s).startsWith(preview))) continue
         uniquePreview = preview
       }
       const result = await cli.focusNativeChatTab(title, {
         ...(uniquePreview ? { uniquePreview } : {}),
-        initialDelayMs: first ? 180 : 0, verifyWorkspace, otherTitles, otherWorkspaceTitles
+        initialDelayMs: first ? 180 : 0,
+        timeoutMs: 8500,
+        isCancelled,
+        verifyWorkspace,
+        otherTitles,
+        otherWorkspaceTitles
       })
-      if (!(await verifyWorkspace())) return { ok: false, message: '当前工作区已变化，请重试' }
+      if (isCancelled()) return { ok: false, message: '已取消打开对话' }
+      if (!(await verifyWorkspace())) return { ok: false, message: isCancelled() ? '已取消打开对话' : '当前工作区已变化，请重试' }
       if (result.ok) {
         if (result.via === 'tab' || result.via === 'sidebar') return { ok: true }
         return { ok: false, message: '未能确认已打开目标对话' }
       }
       first = false
     }
-    return { ok: false, message: `未能自动定位「${session.title}」，请核对原工作区和同名对话` }
+    return { ok: false, message: `未能自动定位「${sessionDisplayTitle(session)}」，请核对原工作区和同名对话` }
+  }
+
+  function openExactWithDeadline(session: LiveSession, childLink = false, runSeq = ++navSeq): Promise<ActionResult> {
+    let timedOut = false
+    const isCancelled = () => disposed || timedOut || runSeq !== navSeq
+    return withDeadline(
+      () => openExactSession(session, childLink, isCancelled),
+      cardOpenTimeoutMs(),
+      () => {
+        timedOut = true
+        return { ok: false, message: `打开原对话超时，请重试或手动查看「${sessionDisplayTitle(session)}」` }
+      }
+    )
   }
 
   orca.panels.handle('card.open', ({ id, reviewVersion, parentId }) => navigate(async () => {
+    if (disposed) return { ok: false, message: '审查看板已停用' }
     if (parentId !== undefined) {
+      // Refuse hidden remote child/parent links before refreshing so zero CLI calls or storage writes occur.
+      const cachedTarget = liveSessions.find(s => s.id === id)
+      const cachedParent = liveSessions.find(s => s.id === parentId)
+      const remoteLink =
+        (cachedTarget ? isRemoteUnverified(cachedTarget) : Boolean(parseScopedSessionId(id).environment)) ||
+        (cachedParent ? isRemoteUnverified(cachedParent) : Boolean(parseScopedSessionId(parentId).environment))
+      if (remoteLink) {
+        const preSettings = await readSettings()
+        if (disposed) return { ok: false, message: '审查看板已停用' }
+        if (!preSettings.showRemoteUnverified) {
+          return { ok: false, message: '远程未验证会话当前处于隐藏状态' }
+        }
+      }
       // Child links never mark either card viewed. Revalidate the relationship
       // after the click so a completed or reassigned worker cannot be opened by an old row.
       const fresh = await serial(() => refreshInternal(false))
@@ -583,16 +895,41 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (disposed || fresh.error || !parent?.activeChildren?.some(c => c.id === id) || targets.length !== 1) {
         return { ok: false, message: '子助手状态已变化，请核对最新列表', snapshot: fresh }
       }
-      return openExactSession(targets[0], true)
+      const target = targets[0]
+      const fullSettings = await readSettings()
+      if (disposed) return { ok: false, message: '审查看板已停用' }
+      if (isRemoteUnverified(target) && !fullSettings.showRemoteUnverified) {
+        return { ok: false, message: '远程未验证会话当前处于隐藏状态' }
+      }
+      const openSeq = ++navSeq
+      const remoteEnv = target.host ?? parseScopedSessionId(target.id).environment
+      if (remoteEnv) {
+        startBackgroundFocus(target, openSeq)
+        return { ok: true, message: `正在切换 ${remoteEnv} 的会话「${sessionDisplayTitle(target)}」…` }
+      }
+      return openExactWithDeadline(target, true, openSeq)
     }
     if (refreshedAt === 0) await serial(() => refreshInternal(false))
+    if (disposed) return { ok: false, message: '审查看板已停用' }
     const session = liveSessions.find(s => s.id === id)
     if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+    const fullSettings = await readSettings()
+    if (disposed) return { ok: false, message: '审查看板已停用' }
+    if (isRemoteUnverified(session) && !fullSettings.showRemoteUnverified) {
+      return { ok: false, message: '远程未验证会话当前处于隐藏状态' }
+    }
+    const openSeq = ++navSeq
+    const remoteEnv = session.host ?? parseScopedSessionId(session.id).environment
+    if (remoteEnv) {
+      // Remote paired-environment sessions run focus in the background without prematurely marking viewed.
+      startBackgroundFocus(session, openSeq)
+      return { ok: true, message: `正在切换 ${remoteEnv} 的会话「${sessionDisplayTitle(session)}」…` }
+    }
     const before = await buildSnapshot(applyPendingQuickReplies(await loadStore()))
     const initial = before.cards.find(c => c.id === id && c.bucket === 'review')
     const expected = reviewVersion ?? initial?.reviewVersion
-    const opened = await openExactSession(session)
-    if (!opened.ok || !initial || !expected || disposed || before.error) return opened
+    const opened = await openExactWithDeadline(session, false, openSeq)
+    if (!opened.ok || !initial || !expected || disposed || openSeq !== navSeq || before.error) return opened
     return serial(async () => {
       if (disposed || lastError) return opened
       const saved = applyPendingQuickReplies(await loadStore())
@@ -623,6 +960,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (disposed) return { ok: false, message: '审查看板已停用' }
       const original = liveSessions.find((s) => s.id === id)
       if (!original) return { ok: false, message: '该对话已关闭或不存在' }
+      const fullSettings = await readSettings()
+      if (disposed) return { ok: false, message: '审查看板已停用' }
+      if (isRemoteUnverified(original) && !fullSettings.showRemoteUnverified) {
+        return { ok: false, message: '远程未验证会话当前处于隐藏状态' }
+      }
       const store = applyPendingQuickReplies(await loadStore())
       if (disposed) return { ok: false, message: '审查看板已停用' }
       const sent = await cli.sendReply(original, text)
@@ -644,9 +986,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       liveSessions = liveSessions.map((s) => {
         if (s.id !== id) return s
+        const remote = isRemoteUnverified(s)
         const next: LiveSession = {
-          ...s, rawState: 'working', updatedAt: now, stateStartedAt: now, prompt: text.trim(),
-          turnReviewOwner: 'human', ...(operationId ? { turnOperationId: operationId } : {})
+          ...s,
+          rawState: 'working',
+          updatedAt: now,
+          stateStartedAt: now,
+          prompt: text.trim(),
+          ...(remote ? {} : { turnReviewOwner: 'human' as const }),
+          ...(operationId ? { turnOperationId: operationId } : {})
         }
         delete next.promptMailType
         delete next.isAgentLaunchedDelegation
@@ -662,6 +1010,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   const getDetail = async ({ id }: { id: string }) => {
     if (disposed) return { ok: false, text: '', error: '审查看板已停用' }
     const s = liveSessions.find(session => session.id === id)
+    const remoteTarget = s ? isRemoteUnverified(s) : Boolean(parseScopedSessionId(id).environment)
+    if (remoteTarget) {
+      const fullSettings = await readSettings()
+      if (disposed) return { ok: false, text: '', error: '审查看板已停用' }
+      if (!fullSettings.showRemoteUnverified) {
+        return { ok: false, text: '', error: '远程未验证会话当前处于隐藏状态' }
+      }
+    }
     if (s) {
       let rec
       try {
@@ -684,7 +1040,32 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('card.detail', getDetail)
   orca.panels.handle('card.getDetail', getDetail)
 
-  orca.commands.register('refresh', async () => {
+  // Status bar click: show the board itself. When the CLI cannot (no workspace open, a full-page view),
+  // fall back to toggling the right sidebar, which is what the button did before.
+  let openBoardInFlight: Promise<void> | null = null
+  const cmdOpenBoard = orca.commands.register('open-board', async () => {
+    if (disposed) return
+    if (openBoardInFlight) return openBoardInFlight
+    const run = (async () => {
+      let opened: { ok: boolean; error?: string }
+      try {
+        opened = await cli.openOwnPanel(PANEL_ID)
+      } catch (err) {
+        opened = { ok: false, error: err instanceof Error ? err.message : '未知错误' }
+      }
+      if (disposed || opened.ok) return
+      orca.log(`打开看板失败，改为开关右侧栏：${opened.error || '未知原因'}`)
+      await orca.host.call('commands.run', { action: 'sidebar.right.toggle' }).catch(() => undefined)
+    })()
+    openBoardInFlight = run
+    try {
+      await run
+    } finally {
+      if (openBoardInFlight === run) openBoardInFlight = null
+    }
+  })
+
+  const cmdRefresh = orca.commands.register('refresh', async () => {
     const snap = await serial(() => refreshInternal(true))
     return `待审查 ${snap.counts.review}，进行中 ${snap.counts.working}`
   })
@@ -719,6 +1100,22 @@ export default function activate(orca: OrcaWorkerApi): void {
         await refreshInternal(true)
         return
       }
+      if (lastShowRemoteUnverified !== null && fullSettings.showRemoteUnverified !== lastShowRemoteUnverified) {
+        const prevStore = applyPendingQuickReplies(await loadStore())
+        if (disposed) return
+        const { store: nextStore } = reconcileSessions(prevStore, liveSessions, {
+          now: Date.now(),
+          seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun,
+          includeBotDelegatedDeliverables: fullSettings.includeBotDelegatedDeliverables,
+          showRemoteUnverified: fullSettings.showRemoteUnverified
+        })
+        if (disposed) return
+        await saveStore(nextStore)
+        if (disposed) return
+        lastShowRemoteUnverified = fullSettings.showRemoteUnverified
+        await publish(nextStore)
+        return
+      }
       const store = await loadStore()
       if (disposed) return
       await publish(store)
@@ -736,13 +1133,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   activeStop = () => {
     if (!stopPromise) {
       disposed = true
+      navSeq += 1
       refreshPending = false
       if (debounceTimer) clearTimeout(debounceTimer)
+      if (remotePushTimer) clearTimeout(remotePushTimer)
       if (unverifiedRetryTimer) clearTimeout(unverifiedRetryTimer)
       if (pollTimer) clearInterval(pollTimer)
+      cli.dispose?.()
       subAgent.dispose()
       subWs.dispose()
       subSettings.dispose()
+      cmdOpenBoard.dispose()
+      cmdRefresh.dispose()
       stopPromise = (async () => {
         if (priorStop) {
           await priorStop.catch(() => undefined)
