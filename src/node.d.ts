@@ -27,11 +27,18 @@ declare module 'node:child_process' {
 }
 
 declare module 'node:fs' {
+  export interface Stats {
+    ino: number
+    mtimeMs: number
+    size: number
+    isFile(): boolean
+  }
   export function existsSync(path: string): boolean
   export function mkdtempSync(prefix: string): string
   export function readFileSync(path: string, encoding: 'utf8'): string
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void
   export function writeFileSync(path: string, data: string, options?: { mode?: number; encoding?: string }): void
+  export function statSync(path: string, options?: { throwIfNoEntry?: boolean }): Stats | undefined
 }
 
 declare module 'node:os' {
@@ -50,6 +57,19 @@ declare module 'node:path' {
 
 declare module 'node:url' {
   export function fileURLToPath(url: string): string
+  export function pathToFileURL(path: string): { href: string }
+}
+
+declare module 'node:sqlite' {
+  export class DatabaseSync {
+    constructor(location: string, options?: { readOnly?: boolean; timeout?: number })
+    exec(sql: string): void
+    prepare(sql: string): {
+      all(): Record<string, unknown>[]
+      get(): Record<string, unknown> | undefined
+    }
+    close(): void
+  }
 }
 
 declare const process: {

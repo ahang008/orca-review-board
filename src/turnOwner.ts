@@ -9,8 +9,34 @@ import { execFile } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import type { LiveSession, TurnReviewOwner } from './protocol'
 import type { RawInboxMessage, RawRunRow } from './orcaCli'
+
+const SUPPORTED_LEDGER_PLATFORMS = new Set(['darwin', 'win32'])
+
+export function isSupportedLedgerPlatform(platform: string = process.platform): boolean {
+  return SUPPORTED_LEDGER_PLATFORMS.has(platform)
+}
+
+export function resolveOrcaDataRoot(
+  platform: string = process.platform,
+  env: Record<string, string | undefined> = process.env,
+  home: string = homedir()
+): string | null {
+  if (platform === 'darwin') {
+    return path.join(home, 'Library', 'Application Support', 'orca')
+  }
+  if (platform === 'win32') {
+    const appData = env.APPDATA?.trim()
+    return appData ? path.join(appData, 'orca') : path.join(home, 'AppData', 'Roaming', 'orca')
+  }
+  return null
+}
+
+export function sqliteImmutableUri(file: string): string {
+  return `${pathToFileURL(path.resolve(file)).href}?mode=ro&immutable=1`
+}
 
 export interface TurnReceipt {
   id: string
@@ -197,11 +223,11 @@ interface CachedOwnerEntry {
 }
 
 export function createTurnOwnerReader(options: TurnOwnerReaderOptions = {}) {
+  const platform = options.platform ?? process.platform
   const readFn =
     options.readReceiptsFn ??
     ((ids: string[], pendingQuickReplyOpIds?: ReadonlyMap<string, string>) =>
-      readReceipts(ids, pendingQuickReplyOpIds, options.dbPath))
-  const platform = options.platform ?? process.platform
+      readReceipts(ids, pendingQuickReplyOpIds, options.dbPath, platform))
   const nowFn = options.nowFn ?? (() => Date.now())
   const refreshIntervalMs = options.refreshIntervalMs ?? 60_000
   const unverifiedRetryMs = options.unverifiedRetryMs ?? 2_000
@@ -221,7 +247,7 @@ export function createTurnOwnerReader(options: TurnOwnerReaderOptions = {}) {
       const { lastDirectHumanSubmittedAt: _prior, ...rest } = s
       return rest
     })
-    if (platform !== 'darwin') {
+    if (!isSupportedLedgerPlatform(platform)) {
       return sessions.map((s) => ({ ...s, turnReviewOwner: 'unverified' as const }))
     }
 
@@ -357,7 +383,8 @@ const SAFE_OP_ID_RE = /^[a-z0-9_.:-]{6,128}$/i
 async function readReceipts(
   ids: string[],
   pendingQuickReplyOpIds?: ReadonlyMap<string, string>,
-  dbPath?: string
+  dbPath?: string,
+  platform: string = process.platform
 ): Promise<ReceiptReaderResult> {
   // All interpolated ids have passed the exact UUID grammar; any quick-reply op IDs pass SAFE_OP_ID_RE.
   const qrValues: string[] = []
@@ -486,35 +513,105 @@ async function readReceipts(
                AND t.kind='turn' AND t.hidden=0 AND t.turn_completed_at BETWEEN q.submitted_at AND o.latestSubmittedAt)
       ) AS pendingQuickReplyUnanswered
     FROM origin_att o`
-  const file = dbPath || path.join(homedir(), 'Library/Application Support/orca/agent-session-domain.db')
+  const root = resolveOrcaDataRoot(platform)
+  const file = dbPath || (root ? path.join(root, 'agent-session-domain.db') : null)
+  if (!file) return { ok: false, rows: [] }
   const rows = await readSqliteRows<TurnReceipt>(file, query)
   return { ok: rows !== null, rows: rows ?? [] }
 }
 
 // A closed WAL-mode database may have no shared-memory file. On macOS the
-// regular read-only open then fails with SQLITE_CANTOPEN. Immutable reads
-// bypass the WAL entirely, so discard the result if a writer resumes meanwhile.
+// regular read-only open then fails with SQLITE_CANTOPEN; on Windows
+// node:sqlite read-only open would create a stray -shm sidecar unless opened
+// with immutable=1. Immutable reads bypass the WAL entirely, so discard the
+// result if a writer resumes meanwhile.
 export async function readSqliteRows<T>(
   file: string, query: string, attempt: (source: string, sql: string) => Promise<T[] | null> = queryReadonly
 ): Promise<T[] | null> {
+  const hasWal = () => (statSync(file + '-wal', { throwIfNoEntry: false })?.size ?? 0) > 0
+  const tryImmutable = async (): Promise<T[] | null> => {
+    try {
+      const before = statSync(file)
+      if (!before?.isFile() || hasWal()) return null
+      const retry = await attempt(sqliteImmutableUri(file), query)
+      const after = statSync(file)
+      return !after || hasWal() || before.ino !== after.ino || before.mtimeMs !== after.mtimeMs || before.size !== after.size
+        ? null : retry
+    } catch {
+      // If the state of the database or WAL cannot be verified, do not trust a retry.
+      return null
+    }
+  }
+  if (
+    process.platform === 'win32' &&
+    attempt === queryReadonly &&
+    existsSync(file) &&
+    !existsSync(file + '-shm') &&
+    !hasWal()
+  ) {
+    const cold = await tryImmutable()
+    if (cold !== null && !existsSync(file + '-shm')) return cold
+  }
   const rows = await attempt(file, query)
   if (rows !== null || !existsSync(file)) return rows
-  const hasWal = () => (statSync(file + '-wal', { throwIfNoEntry: false })?.size ?? 0) > 0
+  return tryImmutable()
+}
+
+type NodeSqliteDatabase = {
+  exec(sql: string): void
+  prepare(sql: string): { all(): Record<string, unknown>[] }
+  close(): void
+}
+
+type NodeSqliteModule = {
+  DatabaseSync: new (
+    location: string,
+    options?: { readOnly?: boolean; timeout?: number }
+  ) => NodeSqliteDatabase
+}
+
+let nodeSqliteLoader: Promise<NodeSqliteModule | null> | null = null
+
+function loadNodeSqlite(): Promise<NodeSqliteModule | null> {
+  if (!nodeSqliteLoader) {
+    nodeSqliteLoader = import('node:sqlite')
+      .then((mod) =>
+        typeof (mod as Partial<NodeSqliteModule>)?.DatabaseSync === 'function'
+          ? (mod as unknown as NodeSqliteModule)
+          : null
+      )
+      .catch(() => null)
+  }
+  return nodeSqliteLoader
+}
+
+async function queryReadonlyWithNodeSqlite<T>(file: string, query: string): Promise<T[] | null> {
+  const sqlite = await loadNodeSqlite()
+  if (!sqlite) return null
+  let db: NodeSqliteDatabase | null = null
   try {
-    const before = statSync(file)
-    if (!before.isFile() || hasWal()) return null
-    const uriPath = encodeURI(path.resolve(file)).replace(/\?/g, '%3F').replace(/#/g, '%23')
-    const retry = await attempt(`file:${uriPath}?mode=ro&immutable=1`, query)
-    const after = statSync(file)
-    return hasWal() || before.ino !== after.ino || before.mtimeMs !== after.mtimeMs || before.size !== after.size
-      ? null : retry
+    db = new sqlite.DatabaseSync(file, { readOnly: true, timeout: 2000 })
+    if (!file.includes('immutable=1')) {
+      try {
+        db.exec('PRAGMA busy_timeout = 2000')
+      } catch {
+        // Ignore if runtime already applies constructor timeout or rejects PRAGMA in read-only mode.
+      }
+    }
+    const rows = db.prepare(query).all()
+    return Array.isArray(rows) ? rows.map((row) => ({ ...row }) as T) : null
   } catch {
-    // If the state of the database or WAL cannot be verified, do not trust a retry.
     return null
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // Ignore close errors.
+    }
   }
 }
 
-function queryReadonly<T>(file: string, query: string): Promise<T[] | null> {
+function queryReadonlyWithCli<T>(file: string, query: string): Promise<T[] | null> {
   return new Promise((resolve) => {
     execFile(
       '/usr/bin/sqlite3',
@@ -532,6 +629,16 @@ function queryReadonly<T>(file: string, query: string): Promise<T[] | null> {
       }
     )
   })
+}
+
+function queryReadonly<T>(file: string, query: string): Promise<T[] | null> {
+  if (process.platform === 'darwin') {
+    return queryReadonlyWithCli<T>(file, query)
+  }
+  if (process.platform === 'win32') {
+    return queryReadonlyWithNodeSqlite<T>(file, query)
+  }
+  return Promise.resolve(null)
 }
 
 export interface DispatchContext {
@@ -599,19 +706,20 @@ interface ProjectBindingOptions {
 // Resolve delivered work separately from current turn ownership, using the
 // Bot's input at dispatch time and all worker relations in merged turns.
 export function createProjectBindingReader(options: ProjectBindingOptions = {}) {
-  const root = path.join(homedir(), 'Library/Application Support/orca')
-  const domain = options.domainDbPath ?? path.join(root, 'agent-session-domain.db')
-  const orchestration = options.orchestrationDbPath ?? path.join(root, 'orchestration.db')
+  const platform = options.platform ?? process.platform
+  const root = resolveOrcaDataRoot(platform)
+  const domain = options.domainDbPath ?? (root ? path.join(root, 'agent-session-domain.db') : null)
+  const orchestration = options.orchestrationDbPath ?? (root ? path.join(root, 'orchestration.db') : null)
   // Supplying test paths must never fall through to a third, real database.
   const itemsDb = options.botItemsDbPath ?? (options.domainDbPath || options.orchestrationDbPath
-    ? null : path.join(root, 'bot-items.sqlite'))
+    ? null : (root ? path.join(root, 'bot-items.sqlite') : null))
   const read = options.readRowsFn ?? readSqliteRows
   // Per-reader, in memory only. A successful empty result also replaces the
   // snapshot, so canceled items disappear as soon as the ledger is readable.
   let lastItems: BotItemLink[] | undefined
   return async (sessionIds: readonly string[], botIds: readonly string[] = sessionIds): Promise<ProjectBindings> => {
     const ids = [...new Set(sessionIds.filter(id => uuid.test(id)).map(id => id.toLowerCase()))]
-    if (!ids.length || (options.platform ?? process.platform) !== 'darwin') {
+    if (!ids.length || !isSupportedLedgerPlatform(platform) || !domain || !orchestration) {
       return { runs: [], messages: [] }
     }
     // Bound the delivered prompt history and only collect a short excerpt of return mail.
