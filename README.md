@@ -142,6 +142,7 @@ orca plugin check . --json
 ## License
 
 [MIT](./LICENSE)
+
 ---
 
 ## About the Author
