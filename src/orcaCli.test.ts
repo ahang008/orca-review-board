@@ -1,6 +1,7 @@
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
 import {
   applyBotChatTitles,
@@ -26,22 +27,55 @@ import {
 } from './orcaCli'
 import type { LiveSession } from './protocol'
 
+type FakeCliSpec = {
+  /** POSIX shell script body used on non-Windows platforms. */
+  sh: string
+  /** Node.js ESM body used on Windows via `node --import` (receives `dir`, `args`, `emit`, `logCall`). */
+  node: string
+}
+
 function withFakeCli(
-  scriptBody: string,
+  spec: FakeCliSpec,
   fn: (dir: string) => Promise<void>
 ): Promise<void> {
   const dir = mkdtempSync(path.join(tmpdir(), 'review-board-cli-'))
-  const saved = { cli: process.env.ORCA_CLI_COMMAND, home: process.env.HOME, key: process.env.ORCA_PLUGIN_KEY }
+  const saved = {
+    cli: process.env.ORCA_CLI_COMMAND,
+    home: process.env.HOME,
+    key: process.env.ORCA_PLUGIN_KEY,
+    nodeOptions: process.env.NODE_OPTIONS
+  }
   const restore = (key: string, value?: string) => {
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
   }
   return (async () => {
     try {
-      const fake = path.join(dir, 'orca')
-      writeFileSync(fake, `#!/bin/sh\n${scriptBody}\n`, { mode: 0o755 })
-      assert.ok(existsSync(fake))
-      process.env.ORCA_CLI_COMMAND = fake
+      if (process.platform === 'win32') {
+        const stub = path.join(dir, 'fake-orca.mjs')
+        writeFileSync(
+          stub,
+          [
+            "import { appendFileSync, existsSync, readFileSync, writeSync } from 'node:fs'",
+            "import path from 'node:path'",
+            `const dir = ${JSON.stringify(dir)}`,
+            'const firstArg = process.argv[1] ? path.basename(process.argv[1]) : ""',
+            'const args = firstArg ? [firstArg, ...process.argv.slice(2)] : []',
+            'const emit = (text) => writeSync(1, text.endsWith("\\n") ? text : `${text}\\n`)',
+            'const logCall = () => appendFileSync(path.join(dir, "calls.log"), `${args.join(" ")}\\n`)',
+            spec.node,
+            'process.exit(0)'
+          ].join('\n')
+        )
+        assert.ok(existsSync(stub))
+        process.env.ORCA_CLI_COMMAND = process.execPath
+        process.env.NODE_OPTIONS = `--import=${pathToFileURL(stub).href}`
+      } else {
+        const fake = path.join(dir, 'orca')
+        writeFileSync(fake, `#!/bin/sh\n${spec.sh}\n`, { mode: 0o755 })
+        assert.ok(existsSync(fake))
+        process.env.ORCA_CLI_COMMAND = fake
+      }
       process.env.HOME = dir
       delete process.env.ORCA_PLUGIN_KEY
       await fn(dir)
@@ -49,6 +83,7 @@ function withFakeCli(
       restore('ORCA_CLI_COMMAND', saved.cli)
       restore('HOME', saved.home)
       restore('ORCA_PLUGIN_KEY', saved.key)
+      restore('NODE_OPTIONS', saved.nodeOptions)
       rmSync(dir, { recursive: true, force: true })
     }
   })()
@@ -56,12 +91,21 @@ function withFakeCli(
 
 test('listSessions keeps the hostId Orca names and adds no field when it is missing or empty', async () => {
   await withFakeCli(
-    [
-      'case "$1 $2" in',
-      '"agent list") cat "$(dirname "$0")/agents.json" ;;',
-      `*) echo '{"ok":true,"result":{"worktrees":[],"messages":[],"workers":[],"runs":[]}}' ;;`,
-      'esac'
-    ].join('\n'),
+    {
+      sh: [
+        'case "$1 $2" in',
+        '"agent list") cat "$(dirname "$0")/agents.json" ;;',
+        `*) echo '{"ok":true,"result":{"worktrees":[],"messages":[],"workers":[],"runs":[]}}' ;;`,
+        'esac'
+      ].join('\n'),
+      node: [
+        'if (`${args[0]} ${args[1]}` === "agent list") {',
+        '  emit(readFileSync(path.join(dir, "agents.json"), "utf8"))',
+        '} else {',
+        '  emit(\'{"ok":true,"result":{"worktrees":[],"messages":[],"workers":[],"runs":[]}}\')',
+        '}'
+      ].join('\n')
+    },
     async (dir) => {
       const base = {
         kind: 'chat',
@@ -199,25 +243,47 @@ describe('pickOwnPluginKey', () => {
 describe('openOwnPanel', () => {
   test('caches resolved key per adapter instance, retries with fresh key on plugin_not_found, and preserves cache on real host no_workspace shape', async () => {
     await withFakeCli(
-      [
-        'DIR="$(dirname "$0")"',
-        'echo "$*" >> "$DIR/calls.log"',
-        'case "$1 $2" in',
-        '"plugin list") cat "$DIR/plugins.json" ;;',
-        '"plugin open")',
-        '  KEY="$3"',
-        '  MODE="$(cat "$DIR/mode.txt" 2>/dev/null || echo ok)"',
-        '  if [ "$MODE" = "no_workspace" ]; then',
-        // Exact host 1.4.326 shape: code is `invalid_argument`, real reason is in `data.reason`.
-        `    echo '{"ok":false,"error":{"code":"invalid_argument","message":"Open a workspace first.","data":{"reason":"no_workspace"}}}'`,
-        '  elif [ "$MODE" = "only_git" ] && [ "$KEY" = "local.review-board" ]; then',
-        `    echo '{"ok":false,"error":{"code":"plugin_not_found","message":"No valid plugin local.review-board"}}'`,
-        '  else',
-        `    echo '{"ok":true,"result":{"pluginKey":"'"$KEY"'","kind":"panel","panelId":"review-board"}}'`,
-        '  fi ;;',
-        `*) echo '{"ok":false,"error":{"message":"unexpected"}}' ;;`,
-        'esac'
-      ].join('\n'),
+      {
+        sh: [
+          'DIR="$(dirname "$0")"',
+          'echo "$*" >> "$DIR/calls.log"',
+          'case "$1 $2" in',
+          '"plugin list") cat "$DIR/plugins.json" ;;',
+          '"plugin open")',
+          '  KEY="$3"',
+          '  MODE="$(cat "$DIR/mode.txt" 2>/dev/null || echo ok)"',
+          '  if [ "$MODE" = "no_workspace" ]; then',
+          // Exact host 1.4.326 shape: code is `invalid_argument`, real reason is in `data.reason`.
+          `    echo '{"ok":false,"error":{"code":"invalid_argument","message":"Open a workspace first.","data":{"reason":"no_workspace"}}}'`,
+          '  elif [ "$MODE" = "only_git" ] && [ "$KEY" = "local.review-board" ]; then',
+          `    echo '{"ok":false,"error":{"code":"plugin_not_found","message":"No valid plugin local.review-board"}}'`,
+          '  else',
+          `    echo '{"ok":true,"result":{"pluginKey":"'"$KEY"'","kind":"panel","panelId":"review-board"}}'`,
+          '  fi ;;',
+          `*) echo '{"ok":false,"error":{"message":"unexpected"}}' ;;`,
+          'esac'
+        ].join('\n'),
+        node: [
+          'logCall()',
+          'const cmd = `${args[0]} ${args[1]}`',
+          'if (cmd === "plugin list") {',
+          '  emit(readFileSync(path.join(dir, "plugins.json"), "utf8"))',
+          '} else if (cmd === "plugin open") {',
+          '  const key = args[2]',
+          '  const modeFile = path.join(dir, "mode.txt")',
+          '  const mode = existsSync(modeFile) ? readFileSync(modeFile, "utf8").trim() : "ok"',
+          '  if (mode === "no_workspace") {',
+          '    emit(\'{"ok":false,"error":{"code":"invalid_argument","message":"Open a workspace first.","data":{"reason":"no_workspace"}}}\')',
+          '  } else if (mode === "only_git" && key === "local.review-board") {',
+          '    emit(\'{"ok":false,"error":{"code":"plugin_not_found","message":"No valid plugin local.review-board"}}\')',
+          '  } else {',
+          '    emit(JSON.stringify({ ok: true, result: { pluginKey: key, kind: "panel", panelId: "review-board" } }))',
+          '  }',
+          '} else {',
+          '  emit(\'{"ok":false,"error":{"message":"unexpected"}}\')',
+          '}'
+        ].join('\n')
+      },
       async (dir) => {
         const listOf = (key: string) =>
           JSON.stringify({
@@ -273,14 +339,25 @@ describe('openOwnPanel', () => {
 
   test('does not cache a key when the very first open fails', async () => {
     await withFakeCli(
-      [
-        'DIR="$(dirname "$0")"',
-        'echo "$*" >> "$DIR/calls.log"',
-        'case "$1 $2" in',
-        '"plugin list") cat "$DIR/plugins.json" ;;',
-        `"plugin open") echo '{"ok":false,"error":{"code":"invalid_argument","message":"Open a workspace first.","data":{"reason":"no_workspace"}}}' ;;`,
-        'esac'
-      ].join('\n'),
+      {
+        sh: [
+          'DIR="$(dirname "$0")"',
+          'echo "$*" >> "$DIR/calls.log"',
+          'case "$1 $2" in',
+          '"plugin list") cat "$DIR/plugins.json" ;;',
+          `"plugin open") echo '{"ok":false,"error":{"code":"invalid_argument","message":"Open a workspace first.","data":{"reason":"no_workspace"}}}' ;;`,
+          'esac'
+        ].join('\n'),
+        node: [
+          'logCall()',
+          'const cmd = `${args[0]} ${args[1]}`',
+          'if (cmd === "plugin list") {',
+          '  emit(readFileSync(path.join(dir, "plugins.json"), "utf8"))',
+          '} else if (cmd === "plugin open") {',
+          '  emit(\'{"ok":false,"error":{"code":"invalid_argument","message":"Open a workspace first.","data":{"reason":"no_workspace"}}}\')',
+          '}'
+        ].join('\n')
+      },
       async (dir) => {
         writeFileSync(
           path.join(dir, 'plugins.json'),

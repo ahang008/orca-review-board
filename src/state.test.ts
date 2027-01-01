@@ -2,9 +2,20 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { createReviewStore } from './reviewStore'
 import type { JsonValue } from 'orca/worker'
-import { createProjectBindingReader, createTurnOwnerReader, readSqliteRows, verifiedTurnOwner, type ProjectBindings, type TurnReceipt } from './turnOwner'
+import {
+  createProjectBindingReader,
+  createTurnOwnerReader,
+  isSupportedLedgerPlatform,
+  readSqliteRows,
+  resolveOrcaDataRoot,
+  sqliteImmutableUri,
+  verifiedTurnOwner,
+  type ProjectBindings,
+  type TurnReceipt
+} from './turnOwner'
 import { assert, describe, test } from 'orca/testing'
 import type { LiveSession } from './protocol'
 import {
@@ -35,6 +46,38 @@ import {
   reopenCardToReview,
   type PersistedReviewStore
 } from './state'
+
+function execSqlite(file: string, sql: string): void {
+  if (process.platform === 'darwin') {
+    execFileSync('/usr/bin/sqlite3', [file, sql])
+    return
+  }
+  const db = new DatabaseSync(file)
+  try {
+    db.exec(sql)
+  } finally {
+    db.close()
+  }
+}
+
+function checkpointWalTruncate(file: string, sql: string): string {
+  if (process.platform === 'darwin') {
+    return execFileSync('/usr/bin/sqlite3', [file, `${sql}\nPRAGMA wal_checkpoint(TRUNCATE);`], { encoding: 'utf8' })
+      .trim()
+      .split('\n')
+      .at(-1) ?? ''
+  }
+  const db = new DatabaseSync(file)
+  try {
+    db.exec(sql)
+    const row = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as
+      | { busy?: number; log?: number; checkpointed?: number }
+      | undefined
+    return `${row?.busy ?? -1}|${row?.log ?? -1}|${row?.checkpointed ?? -1}`
+  } finally {
+    db.close()
+  }
+}
 
 function session(overrides: Partial<LiveSession> = {}): LiveSession {
   return {
@@ -2548,7 +2591,10 @@ describe('round-1 adversarial review guards (B-01..B-03, M-01..M-13, C-01)', () 
   })
 
   test('SQLite end-to-end integration: prevNonAgentWasHuman survives SQL NULL on human turns, blocks coordinator->grandchild chains, and tracks quick-reply opId', async () => {
-    if (process.platform !== 'darwin') return
+    if (!isSupportedLedgerPlatform(process.platform)) {
+      // Skipped on unsupported platforms: SQLite ledger integration only runs on darwin/win32.
+      return
+    }
     const dir = mkdtempSync(path.join(tmpdir(), 'orca-rb-sqlite-'))
     const dbFile = path.join(dir, 'ledger.db')
     try {
@@ -2612,9 +2658,9 @@ describe('round-1 adversarial review guards (B-01..B-03, M-01..M-13, C-01)', () 
           '{"blocks":[{"type":"text","text":"Continue where you left off."}]}');
         INSERT INTO agent_session_command_receipts VALUES ('${sQuickReply}', 'op-cont', 'trusted-local:usage-limit-continue');
       `
-      execFileSync('/usr/bin/sqlite3', [dbFile, sqlInit])
+      execSqlite(dbFile, sqlInit)
 
-      const reader = createTurnOwnerReader({ dbPath: dbFile, platform: 'darwin' })
+      const reader = createTurnOwnerReader({ dbPath: dbFile, platform: process.platform })
       const out = await reader(
         [
           session({ id: sHumanCoord, rawState: 'working', prompt: '──── From: STRUCTWORKER_1 (worker_done) ──── 盲审结果回传', promptMailType: 'worker_done', turnReviewOwner: undefined }),
@@ -2632,10 +2678,10 @@ describe('round-1 adversarial review guards (B-01..B-03, M-01..M-13, C-01)', () 
       assert.deepEqual(out.map(s => s.lastDirectHumanSubmittedAt), [1000, 1000, undefined, 2000])
 
       // Owner receipts share the closed-WAL retry with the project ledgers.
-      execFileSync('/usr/bin/sqlite3', [dbFile, 'PRAGMA journal_mode=WAL; PRAGMA wal_checkpoint(TRUNCATE);'])
+      execSqlite(dbFile, 'PRAGMA journal_mode=WAL; PRAGMA wal_checkpoint(TRUNCATE);')
       const cold = path.join(dir, 'closed.db')
       renameSync(dbFile, cold)
-      const owner = createTurnOwnerReader({ dbPath: cold, platform: 'darwin' })
+      const owner = createTurnOwnerReader({ dbPath: cold, platform: process.platform })
       const [quick] = await owner([session({ id: sQuickReply, prompt: 'Continue where you left off.',
         turnReviewOwner: undefined })], new Map([[sQuickReply, 'op-qr-live']]))
       assert.equal(quick.turnReviewOwner, 'human')
@@ -2907,7 +2953,7 @@ describe('coordinator deliverables', () => {
     const domainDbPath = path.join(dir, 'agent-session-domain.db')
     const orchestrationDbPath = path.join(dir, 'orchestration.db')
     const botItemsDbPath = path.join(dir, 'bot-items.sqlite')
-    const db = (file: string, sql: string) => execFileSync('/usr/bin/sqlite3', [file, sql])
+    const db = (file: string, sql: string) => execSqlite(file, sql)
     try {
       const input = (i: number, body: object) => `
         INSERT INTO journal_delivered_prompts VALUES ('${id(1)}','e1','p${i}',${i},0,0);
@@ -3033,7 +3079,7 @@ describe('coordinator deliverables', () => {
     const domainDbPath = path.join(dir, 'agent-session-domain.db')
     const orchestrationDbPath = path.join(dir, 'orchestration.db')
     const botItemsDbPath = path.join(dir, 'bot-items.sqlite')
-    const db = (file: string, sql: string) => execFileSync('/usr/bin/sqlite3', [file, sql])
+    const db = (file: string, sql: string) => execSqlite(file, sql)
     const quote = (value: string) => "'" + value.replace(/'/g, "''") + "'"
     db(domainDbPath, `
       CREATE TABLE journal_chat_state(session_id TEXT, epoch TEXT);
@@ -3088,19 +3134,19 @@ describe('coordinator deliverables', () => {
       l.item(102, 'msg_b1')
       l.item(103, 'msg_a1')
       l.item(108, '')
-      execFileSync('/usr/bin/sqlite3', [l.paths.botItemsDbPath, `
-        INSERT INTO item_links VALUES ('u108','dispatch','ctx_108'), ('u108','dispatch','ctx_review');`])
-      execFileSync('/usr/bin/sqlite3', [l.paths.orchestrationDbPath, `
+      execSqlite(l.paths.botItemsDbPath, `
+        INSERT INTO item_links VALUES ('u108','dispatch','ctx_108'), ('u108','dispatch','ctx_review');`)
+      execSqlite(l.paths.orchestrationDbPath, `
         INSERT INTO dispatch_contexts VALUES
           ('ctx_108','${bot.id}',NULL,'${id(4)}','completed',4500,2000),
           ('ctx_exec','${id(4)}','ctx_108','${id(7)}','completed',3500,2100),
           ('ctx_review','${id(4)}','ctx_108','${id(8)}','completed',3800,2200);
         INSERT INTO messages VALUES
-          ('msg_f1','worker_done','${ref(4)}','run:home','视频封面',4500,NULL,'{"dispatchId":"ctx_108"}');`])
-      if (outbound) execFileSync('/usr/bin/sqlite3', [l.paths.orchestrationDbPath, `
+          ('msg_f1','worker_done','${ref(4)}','run:home','视频封面',4500,NULL,'{"dispatchId":"ctx_108"}');`)
+      if (outbound) execSqlite(l.paths.orchestrationDbPath, `
         INSERT INTO messages VALUES
-          ('msg_ff','handoff','${ref(2)}','${ref(5)}','跨区咨询',5500,NULL,NULL);`])
-      execFileSync('/usr/bin/sqlite3', [l.paths.orchestrationDbPath, `
+          ('msg_ff','handoff','${ref(2)}','${ref(5)}','跨区咨询',5500,NULL,NULL);`)
+      execSqlite(l.paths.orchestrationDbPath, `
         ALTER TABLE messages ADD COLUMN body TEXT;
         UPDATE messages SET body='视频封面制作已核对指定原片和120条字幕，已选定封面文字。' WHERE id='msg_f1';
         UPDATE messages SET body='原报告定价已复核。' WHERE id='msg_d2';
@@ -3108,7 +3154,7 @@ describe('coordinator deliverables', () => {
         UPDATE messages SET body='接口试验已完成。' WHERE id='msg_b2';
         INSERT INTO messages VALUES
           ('msg_f0','worker_done','${ref(4)}','run:home','旧版',4400,NULL,'{"dispatchId":"ctx_108"}','旧结论'),
-          ('msg_f2','worker_done','${ref(4)}','run:home','下级',4600,NULL,'{"dispatchId":"ctx_review"}','下级结论');`])
+          ('msg_f2','worker_done','${ref(4)}','run:home','下级',4600,NULL,'{"dispatchId":"ctx_review"}','下级结论');`)
       const sessions = [
         { ...bot, title: 'coordinator-bot', updatedAt: 7000, lastAssistantMessage: '请确认明天的优先顺序' },
         fx, lead(3, { title: '工具研发主控' }),
@@ -3640,7 +3686,7 @@ describe('coordinator deliverables', () => {
   })
 
   test('delivery: closed WAL databases recover all items, project splits, direct leads and revisions without creating sidecars', async () => {
-    const l = orderLedger('只读 库#?%-')
+    const l = orderLedger(process.platform === 'win32' ? '只读 库#%-' : '只读 库#?%-')
     const { botItemsDbPath: file, orchestrationDbPath } = l.paths
     try {
       l.prompt(1000, { typedBy: { by: 'host' } })
@@ -3649,22 +3695,21 @@ describe('coordinator deliverables', () => {
       l.order('msg_ccc1', 'msg_ccc2', '工具原评估', 40000, 60000, 3)
       l.peer(61000, 3)
       l.order('msg_ddd1', 'msg_ddd2', '仅校字', 145000, 212000, 3)
-      execFileSync('/usr/bin/sqlite3', [orchestrationDbPath, `INSERT INTO dispatch_contexts VALUES
-        ('ctx_108','${bot.id}',NULL,'${id(4)}','completed',70000,30000);`])
+      execSqlite(orchestrationDbPath, `INSERT INTO dispatch_contexts VALUES
+        ('ctx_108','${bot.id}',NULL,'${id(4)}','completed',70000,30000);`)
       // Some sqlite3 builds leave an empty WAL and shared memory after closing.
       // Move only the checkpointed main file to the cold reader's path.
       const writer = file + '.writer'
       renameSync(file, writer)
-      const checkpoint = execFileSync('/usr/bin/sqlite3', [writer, `
+      const checkpoint = checkpointWalTruncate(writer, `
         PRAGMA journal_mode=WAL;
         INSERT INTO items VALUES
           ('u108',108,'视频封面','','${bot.id}','done'),
           ('u103',103,'搜索优化','msg_aaa1','${bot.id}','done'),
           ('u101',101,'体验方案','msg_bbb1','${bot.id}','done'),
           ('u102',102,'ApiX','msg_bbb1','${bot.id}','done');
-        INSERT INTO item_links VALUES ('u108','dispatch','ctx_108');
-        PRAGMA wal_checkpoint(TRUNCATE);`], { encoding: 'utf8' })
-      assert.equal(checkpoint.trim().split('\n').at(-1), '0|0|0')
+        INSERT INTO item_links VALUES ('u108','dispatch','ctx_108');`)
+      assert.equal(checkpoint, '0|0|0')
       renameSync(writer, file)
       const original = readFileSync(file)
       assert.equal(original[18], 2)
@@ -3742,7 +3787,7 @@ describe('coordinator deliverables', () => {
         assert.equal(existsSync(file), broken)
       }
       renameSync(file + '.saved', file)
-      execFileSync('/usr/bin/sqlite3', [file, "UPDATE items SET status='canceled'"])
+      execSqlite(file, "UPDATE items SET status='canceled'")
       assert.deepEqual((await l.read()).items, [])
     } finally { l.close() }
   })
@@ -4223,10 +4268,10 @@ describe('coordinator deliverables', () => {
       l.prompt(1000, { typedBy: { by: 'host' }, blocks: [{ type: 'text', text: '交给项目主控' }] })
       l.order('msg_a1', 'msg_b1', '原交付', 1500, 4000)
       l.item(103, '凭证 msg_a1')
-      const query = (sql: string) => execFileSync('/usr/bin/sqlite3', [l.paths.domainDbPath, sql])
+      const query = (sql: string) => execSqlite(l.paths.domainDbPath, sql)
       query(`CREATE TABLE journal_items(session_id TEXT, epoch TEXT, kind TEXT, hidden INTEGER, turn_completed_at REAL);
         INSERT INTO journal_chat_state VALUES ('${id(2)}','e1');`)
-      const reader = createTurnOwnerReader({ dbPath: l.paths.domainDbPath, platform: 'darwin', refreshIntervalMs: 0 })
+      const reader = createTurnOwnerReader({ dbPath: l.paths.domainDbPath, platform: process.platform, refreshIntervalMs: 0 })
       const direct = { typedBy: { by: 'host' }, blocks: [{ type: 'text', text: '再看一下' }] }
       const insert = (at: number, body: object | string, params: {
         caller?: string; queued?: number; state?: string; epoch?: string; payload?: string; delivered?: boolean
@@ -4957,5 +5002,75 @@ describe('default fail-closed: Bot delegated deliverables disabled by default', 
     assert.equal(p2.store.bootstrapped, true)
     assert.equal(p2.store.records['local-hist']?.bucket, 'done')
     assert.equal(p2.newlyInReview.length, 0)
+  })
+
+  test('win32 ledger adaptation: data root resolution, platform gate, file URI formatting, and fail-closed on missing DB', async () => {
+    assert.equal(isSupportedLedgerPlatform('darwin'), true)
+    assert.equal(isSupportedLedgerPlatform('win32'), true)
+    assert.equal(isSupportedLedgerPlatform('linux'), false)
+
+    assert.equal(
+      resolveOrcaDataRoot('darwin', {}, '/Users/demo'),
+      path.join('/Users/demo', 'Library', 'Application Support', 'orca')
+    )
+    assert.equal(
+      resolveOrcaDataRoot('win32', { APPDATA: 'C:\\Users\\demo\\AppData\\Roaming' }, 'C:\\Users\\demo'),
+      path.join('C:\\Users\\demo\\AppData\\Roaming', 'orca')
+    )
+    assert.equal(
+      resolveOrcaDataRoot('win32', { APPDATA: '   ' }, 'C:\\Users\\demo'),
+      path.join('C:\\Users\\demo', 'AppData', 'Roaming', 'orca')
+    )
+    assert.equal(resolveOrcaDataRoot('linux', {}, '/home/demo'), null)
+
+    const samplePath = process.platform === 'win32'
+      ? 'C:\\Users\\demo\\AppData\\Roaming\\orca\\agent-session-domain.db'
+      : '/tmp/orca dir#1/agent-session-domain.db'
+    const uri = sqliteImmutableUri(samplePath)
+    assert.match(uri, /^file:\/\/\/.*\?mode=ro&immutable=1$/)
+    if (process.platform === 'win32') {
+      assert.equal(uri, 'file:///C:/Users/demo/AppData/Roaming/orca/agent-session-domain.db?mode=ro&immutable=1')
+    }
+
+    const sId = '33333333-3333-4333-8333-000000000001'
+    const liveSess = session({
+      id: sId,
+      rawState: 'working',
+      prompt: 'Windows 本地测试',
+      turnReviewOwner: undefined
+    })
+
+    // Unsupported platform (linux) stays fail-closed -> unverified without querying.
+    let linuxCalled = false
+    const linuxReader = createTurnOwnerReader({
+      platform: 'linux',
+      readReceiptsFn: async () => {
+        linuxCalled = true
+        return { ok: true, rows: [] }
+      }
+    })
+    const [linuxOut] = await linuxReader([liveSess])
+    assert.equal(linuxOut.turnReviewOwner, 'unverified')
+    assert.equal(linuxCalled, false)
+
+    // win32 with missing/unreadable DB stays fail-closed -> unverified (never guesses).
+    const missingDb = path.join(tmpdir(), 'orca-rb-nonexistent-win32-' + Date.now() + '.db')
+    const missingReader = createTurnOwnerReader({ dbPath: missingDb, platform: 'win32' })
+    const [missingOut] = await missingReader([liveSess])
+    assert.equal(missingOut.turnReviewOwner, 'unverified')
+
+    // win32 project binding reader returns empty on linux and allows win32.
+    let bindingReadCalled = false
+    const linuxBindings = await createProjectBindingReader({
+      platform: 'linux',
+      domainDbPath: missingDb,
+      orchestrationDbPath: missingDb,
+      readRowsFn: async () => {
+        bindingReadCalled = true
+        return []
+      }
+    })([sId], [sId])
+    assert.deepEqual(linuxBindings, { runs: [], messages: [] })
+    assert.equal(bindingReadCalled, false)
   })
 })
